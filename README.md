@@ -306,7 +306,7 @@ Found a vulnerability? See [CONTRIBUTING.md](./CONTRIBUTING.md) for responsible 
 
 | Layer        | Technology                                  |
 | ------------ | ------------------------------------------- |
-| WA Server    | NestJS · TypeScript · Baileys (pinned 6.7.21) |
+| WA Server    | NestJS · TypeScript · Baileys (pinned 6.7.24) |
 | Dashboard API| NestJS · Prisma · PostgreSQL 16             |
 | Dashboard UI | Next.js 16 · TailwindCSS · ShadCN UI        |
 | Auth         | JWT + Argon2id · scoped API keys            |

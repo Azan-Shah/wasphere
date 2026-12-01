@@ -2,7 +2,6 @@ import {
   BadGatewayException,
   BadRequestException,
   ForbiddenException,
-  GatewayTimeoutException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -33,12 +32,23 @@ const STRIP_RESPONSE_HEADERS = new Set([
   'x-api-token',
 ]);
 
-const CONNECT_TIMEOUT_MS = 10_000;
-const READ_TIMEOUT_MS = 30_000;
+function timeoutMs(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
+    throw new Error(`${name} must be a positive integer in milliseconds (max 2147483647)`);
+  }
+  return value;
+}
 
 @Injectable()
 export class ProxyService {
   private readonly logger = new Logger(ProxyService.name);
+
+  private readonly connectTimeoutMs = timeoutMs('WA_PROXY_CONNECT_TIMEOUT_MS', 10_000);
+  private readonly responseTimeoutMs = timeoutMs('WA_PROXY_RESPONSE_TIMEOUT_MS', 60_000);
+  private readonly readTimeoutMs = timeoutMs('WA_PROXY_READ_TIMEOUT_MS', 30_000);
 
   constructor(private readonly workspacesService: WorkspacesService) {}
 
@@ -136,109 +146,100 @@ export class ProxyService {
       outHeaders[lower] = Array.isArray(value) ? value.join(', ') : value;
     }
 
-    const requestBody: Buffer | undefined =
-      method !== 'GET' && method !== 'DELETE' ? (req as unknown as { rawBody?: Buffer }).rawBody ?? Buffer.from([]) : undefined;
-
-    if (requestBody !== undefined) {
-      outHeaders['content-length'] = String(requestBody.length);
-    }
+    const requestBody = method !== 'GET' && method !== 'DELETE'
+      ? (req as Request & { rawBody?: Buffer }).rawBody
+      : undefined;
+    delete outHeaders['transfer-encoding'];
+    delete outHeaders['content-length'];
+    if (requestBody) outHeaders['content-length'] = String(requestBody.length);
 
     await new Promise<void>((resolve) => {
-      let connectTimer: ReturnType<typeof setTimeout> | null = null;
-      let readTimer: ReturnType<typeof setTimeout> | null = null;
+      let timer: ReturnType<typeof setTimeout>;
+      let upstream: IncomingMessage | undefined;
       let settled = false;
 
-      // Terminal completion — runs exactly once. Kept separate from "response
-      // received" so res.end() is actually called (and the promise resolves) on
-      // the success path, instead of leaking the socket + timer until the read
-      // timeout fires.
-      const finish = (beforeEnd?: () => void) => {
+      const finish = (action: () => void) => {
         if (settled) return;
         settled = true;
-        if (connectTimer) clearTimeout(connectTimer);
-        if (readTimer) clearTimeout(readTimer);
-        if (beforeEnd) beforeEnd();
-        if (!res.writableEnded) res.end();
+        clearTimeout(timer);
+        res.removeListener('close', onClientClose);
+        action();
         resolve();
       };
+      const fail = (status: HttpStatus, error: string) => {
+        finish(() => {
+          upstream?.destroy();
+          proxyReq.destroy();
+          if (res.destroyed) return;
+          if (res.headersSent) {
+            res.destroy();
+          } else {
+            res.status(status).json({ error });
+          }
+        });
+      };
+      const onClientClose = () => finish(() => {
+        upstream?.destroy();
+        proxyReq.destroy();
+      });
 
-      const options: http.RequestOptions = {
+      const proxyReq = transport.request({
         hostname: parsedUrl.hostname,
         port: parsedUrl.port || (isHttps ? 443 : 80),
-        path: parsedUrl.pathname + (parsedUrl.search ?? ''),
+        path: parsedUrl.pathname + parsedUrl.search,
         method,
         headers: outHeaders,
-      };
-
-      const proxyReq = transport.request(options, (proxyRes: IncomingMessage) => {
-        // Response head received — connection established (NOT terminal).
+      }, (proxyRes) => {
         if (settled) {
           proxyRes.destroy();
           return;
         }
-        if (connectTimer) {
-          clearTimeout(connectTimer);
-          connectTimer = null;
-        }
+        upstream = proxyRes;
+        clearTimeout(timer);
+        timer = setTimeout(
+          () => fail(HttpStatus.GATEWAY_TIMEOUT, 'WA_SERVER_TIMEOUT'),
+          this.readTimeoutMs,
+        );
 
-        // Read timeout: from response reception until the body is fully read.
-        readTimer = setTimeout(() => {
-          proxyRes.destroy();
-          finish(() => {
-            if (!res.headersSent) {
-              res.status(HttpStatus.GATEWAY_TIMEOUT).json({ error: 'WA_SERVER_TIMEOUT' });
-            }
-          });
-        }, READ_TIMEOUT_MS);
-
-        // Strip unwanted response headers
         const forwardHeaders: Record<string, string | string[]> = {};
         for (const [key, value] of Object.entries(proxyRes.headers)) {
           if (STRIP_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
           if (value !== undefined) forwardHeaders[key] = value;
         }
 
-        res.writeHead(proxyRes.statusCode ?? 200, forwardHeaders);
-
-        proxyRes.on('data', (chunk: Buffer) => {
-          if (!res.writableEnded) res.write(chunk);
-        });
-
-        // Body fully received — terminate the client response exactly once.
-        proxyRes.on('end', () => finish());
-
         proxyRes.on('error', (err) => {
-          finish(() => {
-            this.logger.error('Proxy response error', err.message);
-            if (!res.headersSent) {
-              res.status(HttpStatus.BAD_GATEWAY).json({ error: 'WA_SERVER_UNREACHABLE' });
-            }
-          });
+          if (!settled) this.logger.error('Proxy response error', err.message);
+          fail(HttpStatus.BAD_GATEWAY, 'WA_SERVER_UNREACHABLE');
         });
+        proxyRes.on('end', () => finish(() => res.end()));
+        res.writeHead(proxyRes.statusCode ?? 200, forwardHeaders);
+        proxyRes.pipe(res, { end: false });
       });
 
-      connectTimer = setTimeout(() => {
-        proxyReq.destroy();
-        finish(() => {
-          if (!res.headersSent) {
-            res.status(HttpStatus.BAD_GATEWAY).json({ error: 'WA_SERVER_UNREACHABLE' });
-          }
-        });
-      }, CONNECT_TIMEOUT_MS);
-
-      proxyReq.on('error', (err: NodeJS.ErrnoException) => {
-        finish(() => {
-          this.logger.error('Proxy request error', err.message);
-          if (!res.headersSent) {
-            res.status(HttpStatus.BAD_GATEWAY).json({ error: 'WA_SERVER_UNREACHABLE' });
-          }
-        });
+      timer = setTimeout(
+        () => fail(HttpStatus.BAD_GATEWAY, 'WA_SERVER_UNREACHABLE'),
+        this.connectTimeoutMs,
+      );
+      proxyReq.on('socket', (socket) => {
+        const onConnected = () => {
+          if (settled) return;
+          clearTimeout(timer);
+          timer = setTimeout(
+            () => fail(HttpStatus.GATEWAY_TIMEOUT, 'WA_SERVER_TIMEOUT'),
+            this.responseTimeoutMs,
+          );
+        };
+        // An already assigned, reused socket has completed TCP and TLS setup.
+        if (proxyReq.reusedSocket) onConnected();
+        else socket.once(isHttps ? 'secureConnect' : 'connect', onConnected);
       });
-
-      if (requestBody !== undefined && requestBody.length > 0) {
-        proxyReq.write(requestBody);
-      }
-      proxyReq.end();
+      proxyReq.on('error', (err) => {
+        if (!settled) this.logger.error('Proxy request error', err.message);
+        fail(HttpStatus.BAD_GATEWAY, 'WA_SERVER_UNREACHABLE');
+      });
+      res.once('close', onClientClose);
+      if (res.destroyed) onClientClose();
+      else proxyReq.end(requestBody);
     });
   }
 }

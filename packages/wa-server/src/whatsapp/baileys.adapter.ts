@@ -2,11 +2,14 @@ import * as https from 'https';
 import * as net from 'net';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
-import { BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, HttpException, HttpStatus, Injectable, NotFoundException, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import makeWASocket, {
+  Browsers,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   WASocket,
   BaileysEventMap,
@@ -58,12 +61,8 @@ function sanitiseReason(raw: string): string {
   return SAFE_DISCONNECT_REASONS[raw] ?? 'Disconnected';
 }
 
-// Fallback WA protocol version used when fetchLatestBaileysVersion() fails.
-// Source: @whiskeysockets/baileys src/Defaults/baileys-version.json as of 2026-05-20
-//   (Baileys 6.7.21, last verified against WhiskeySockets/Baileys commit history)
-// Refresh this constant whenever Baileys is upgraded or when connection failures
-// suggest WhatsApp has rotated its minimum accepted version.
-const WA_VERSION_FALLBACK: [number, number, number] = [2, 3000, 1015901307];
+const PAIRING_REJECTED =
+  'WhatsApp rejected the client (405). Check the WA Server version before trying to relink.';
 
 async function resolveMediaBuffer(url: string, maxBytes: number): Promise<Buffer> {
   if (url.startsWith('data:')) {
@@ -88,6 +87,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
   // Per-session outgoing-send timestamps (ms) for the per-minute rate cap.
   private readonly sendWindow = new Map<string, number[]>();
   private readonly sessionsDir = './sessions';
+  private versionLookup?: Promise<[number, number, number]>;
+  private versionLookupExpiresAt = 0;
+  private readonly socketAttempts = new Map<string, symbol>();
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deleting = new Set<string>();
   private readonly MAX_RETRIES = 5;
   private readonly RETRY_DELAY_MS = 5000;
 
@@ -169,8 +173,20 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
   }
 
   private getSocket(sessionId: string): WASocket {
+    const info = this.sessionInfo.get(sessionId);
+    if (!info) throw new NotFoundException(`Session ${sessionId} not found`);
     const sock = this.sessions.get(sessionId);
-    if (!sock) throw new NotFoundException(`Session ${sessionId} not found or not connected`);
+    if (info.status !== 'connected' || !sock) {
+      throw new ServiceUnavailableException({
+        error: 'SESSION_NOT_CONNECTED',
+        message: `Session ${sessionId} not connected (status: ${info.status})`,
+        sessionId,
+        status: info.status,
+        lastError: info.lastError ?? null,
+        lastDisconnectCode: info.lastDisconnectCode ?? null,
+        retryCount: info.retryCount,
+      });
+    }
     return sock;
   }
 
@@ -237,6 +253,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
   async createSession(sessionId: string, proxy?: string, config?: Partial<SessionConfig>): Promise<SessionInfo> {
     // Idempotency first — existing session short-circuits before any network I/O.
+    if (this.deleting.has(sessionId)) throw new ConflictException('Session deletion is in progress');
     if (this.sessionInfo.has(sessionId)) {
       return this.getSessionInfo(sessionId);
     }
@@ -255,6 +272,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       }
     }
 
+    // Preflight may have yielded while another request changed this ID.
+    if (this.deleting.has(sessionId)) throw new ConflictException('Session deletion is in progress');
+    if (this.sessionInfo.has(sessionId)) return this.getSessionInfo(sessionId);
+
     const maxSessions = parseInt(process.env.MAX_SESSIONS ?? '10', 10);
     if (this.sessionInfo.size >= maxSessions) {
       throw new HttpException({ message: 'Maximum session limit reached' }, HttpStatus.TOO_MANY_REQUESTS);
@@ -271,7 +292,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       config: initialConfig,
     });
 
-    await this.initSocket(sessionId, proxy, config);
+    await this.startSocket(sessionId, proxy, config);
     return this.getSessionInfo(sessionId);
   }
 
@@ -301,32 +322,43 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       throw new NotFoundException(`Session ${sessionId} not found`);
     }
 
-    const sock = this.sessions.get(sessionId);
-    const info = this.sessionInfo.get(sessionId)!;
+    if (this.deleting.has(sessionId)) throw new ConflictException('Session deletion is in progress');
+    this.deleting.add(sessionId);
+    this.socketAttempts.delete(sessionId);
+    const timer = this.reconnectTimers.get(sessionId);
+    if (timer) clearTimeout(timer);
+    this.reconnectTimers.delete(sessionId);
 
-    if (sock) {
-      if (info.status === 'connected') {
-        await Promise.race([
-          sock.logout().catch(() => {}),
-          new Promise(r => setTimeout(r, 5000)),
-        ]);
-      }
-      sock.end(undefined);
+    try {
+      const sock = this.sessions.get(sessionId);
+      const info = this.sessionInfo.get(sessionId)!;
       this.sessions.delete(sessionId);
+      if (sock) {
+        if (info.status === 'connected') {
+          // Preserve graceful logout, with a bound if the network is down.
+          let timeout: ReturnType<typeof setTimeout>;
+          try {
+            await Promise.race([
+              sock.logout().catch(() => {}),
+              new Promise<void>((resolve) => { timeout = setTimeout(resolve, 5000); }),
+            ]);
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+        sock.end(undefined);
+      }
+
+      this.sessionInfo.delete(sessionId);
+      this.sessionConfigs.delete(sessionId);
+      this.messageCache.delete(sessionId);
+      this.qrMeta.delete(sessionId);
+      this.sendWindow.delete(sessionId);
+      await fs.promises.rm(this.resolveSessionPath(sessionId), { recursive: true, force: true });
+      await this.webhookService.fire('session.deleted', sessionId, { sessionId });
+    } finally {
+      this.deleting.delete(sessionId);
     }
-
-    this.sessionInfo.delete(sessionId);
-    this.messageCache.delete(sessionId);
-    this.qrMeta.delete(sessionId);
-    this.sendWindow.delete(sessionId);
-
-    // Delete stored auth files
-    const sessionPath = this.resolveSessionPath(sessionId);
-    if (fs.existsSync(sessionPath)) {
-      fs.rmSync(sessionPath, { recursive: true });
-    }
-
-    await this.webhookService.fire('session.deleted', sessionId, { sessionId });
   }
 
   async logoutSession(sessionId: string): Promise<void> {
@@ -340,9 +372,46 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     return this.resolveSessionPath(sessionId);
   }
 
+  private protocolVersion(): Promise<[number, number, number]> {
+    if (this.versionLookup && Date.now() < this.versionLookupExpiresAt) {
+      return this.versionLookup;
+    }
+    this.versionLookupExpiresAt = Date.now() + 60_000;
+    this.versionLookup = (async () => {
+      const options = { timeout: 4_000 };
+      const live = await fetchLatestWaWebVersion(options);
+      if (live.isLatest) return live.version;
+      const upstream = await fetchLatestBaileysVersion(options);
+      if (upstream.isLatest) return upstream.version;
+      console.warn('WhatsApp version lookup failed; using the version bundled with Baileys');
+      return DEFAULT_CONNECTION_CONFIG.version;
+    })();
+    return this.versionLookup;
+  }
+
+  private async startSocket(sessionId: string, proxy?: string, config?: Partial<SessionConfig>): Promise<void> {
+    const attempt = Symbol(sessionId);
+    this.socketAttempts.set(sessionId, attempt);
+    try {
+      await this.initSocket(sessionId, attempt, proxy, config);
+    } catch (error) {
+      console.error(`[${sessionId}] Could not initialize WhatsApp socket:`, error);
+      const info = this.sessionInfo.get(sessionId);
+      if (this.socketAttempts.get(sessionId) === attempt && info?.status === 'connecting') {
+        this.sessionInfo.set(sessionId, {
+          ...info,
+          status: 'failed',
+          lastError: 'WA Server could not initialize the session. Check server logs before relinking.',
+        });
+      }
+    } finally {
+      if (this.socketAttempts.get(sessionId) === attempt) this.socketAttempts.delete(sessionId);
+    }
+  }
+
   // ─── Core socket init ──────────────────────────────────────────────────
 
-  private async initSocket(sessionId: string, proxy?: string, configFields?: Partial<SessionConfig>): Promise<void> {
+  private async initSocket(sessionId: string, attempt: symbol, proxy?: string, configFields?: Partial<SessionConfig>): Promise<void> {
     const sessionPath = this.resolveSessionPath(sessionId);
     if (!fs.existsSync(sessionPath)) {
       fs.mkdirSync(sessionPath, { recursive: true });
@@ -370,15 +439,9 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-
-    let version: [number, number, number];
-    try {
-      const fetched = await fetchLatestBaileysVersion();
-      version = fetched.version;
-    } catch {
-      version = WA_VERSION_FALLBACK;
-      console.warn(`[${sessionId}] fetchLatestBaileysVersion failed (likely proxy-only network), using WA_VERSION_FALLBACK`);
-    }
+    const version = await this.protocolVersion();
+    // A delete or replacement may have occurred while awaiting authentication data.
+    if (this.socketAttempts.get(sessionId) !== attempt) return;
 
     const socketOptions: Parameters<typeof makeWASocket>[0] = {
       version,
@@ -387,7 +450,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         keys: makeCacheableSignalKeyStore(state.keys, console as any),
       },
       printQRInTerminal: true,
-      browser: ['WaSphere', 'Chrome', '120.0.0'],
+      browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
       cachedGroupMetadata: async () => undefined,
       retryRequestDelayMs: 2000,
@@ -411,7 +474,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     sock.ev.on('creds.update', saveCreds);
 
     sock.ev.on('connection.update', async (update) => {
-      await this.handleConnectionUpdate(sessionId, update);
+      await this.handleConnectionUpdate(sessionId, sock, update);
     });
 
     sock.ev.on('messages.upsert', async (m) => {
@@ -455,19 +518,22 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
   private async handleConnectionUpdate(
     sessionId: string,
+    sock: WASocket,
     update: Partial<BaileysEventMap['connection.update']>,
   ) {
     const { connection, lastDisconnect, qr } = update;
     const info = this.sessionInfo.get(sessionId);
-    if (!info) return;
+    if (!info || this.sessions.get(sessionId) !== sock) return;
 
     // New QR code generated
     if (qr) {
       const qrBase64 = await QRCode.toDataURL(qr);
+      const current = this.sessionInfo.get(sessionId);
+      if (this.sessions.get(sessionId) !== sock || !current || current.status === 'connected') return;
       const generatedAt = new Date();
       this.qrMeta.set(sessionId, { generatedAt });
       this.sessionInfo.set(sessionId, {
-        ...info,
+        ...current,
         status: 'qr_ready',
         qrCode: qrBase64,
         qrExpiresAt: new Date(generatedAt.getTime() + 60_000),
@@ -483,8 +549,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
     // Successfully connected
     if (connection === 'open') {
-      const sock = this.sessions.get(sessionId);
-      const user = sock?.user;
+      const user = sock.user;
 
       this.qrMeta.delete(sessionId);
       this.sessionInfo.set(sessionId, {
@@ -497,6 +562,8 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         connectedAt: new Date(),
         retryCount: 0,
         lastDisconnectReason: null,
+        lastDisconnectCode: null,
+        lastError: null,
       });
 
       await this.webhookService.fire('session.connected', sessionId, {
@@ -512,16 +579,26 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const rawReason: string =
         (lastDisconnect?.error as any)?.output?.payload?.error ?? String(statusCode ?? 'unknown');
-      const safeReason = sanitiseReason(rawReason);
+      const safeReason = sanitiseReason(String(statusCode ?? rawReason));
+      const lastError = statusCode === 405 ? PAIRING_REJECTED : safeReason;
+      const disconnectedInfo: SessionInfo = {
+        ...info,
+        qrCode: undefined,
+        qrExpiresAt: undefined,
+        lastDisconnectReason: safeReason,
+        lastDisconnectCode: statusCode ?? null,
+        lastError,
+      };
+      this.sessions.delete(sessionId);
+      this.qrMeta.delete(sessionId);
       const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
       console.log(`[${sessionId}] Disconnected — code: ${statusCode}, reason: ${rawReason}`);
 
       if (isLoggedOut) {
         // User explicitly logged out — don't reconnect, clean up
-        this.sessionInfo.set(sessionId, { ...info, status: 'logged_out', lastDisconnectReason: safeReason });
+        this.sessionInfo.set(sessionId, { ...disconnectedInfo, status: 'logged_out' });
         await this.webhookService.fire('session.logged_out', sessionId, {});
-        this.sessions.delete(sessionId);
         return;
       }
 
@@ -532,14 +609,15 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
       if (isAuthFailure || newRetryCount >= maxAttempts) {
         this.sessionInfo.set(sessionId, {
-          ...info,
+          ...disconnectedInfo,
           status: 'failed',
-          lastDisconnectReason: safeReason,
           retryCount: newRetryCount,
         });
         await this.webhookService.fire('session.failed', sessionId, {
           sessionId,
           reason: safeReason,
+          lastDisconnectCode: statusCode ?? null,
+          lastError,
           retryCount: newRetryCount,
         });
         console.error(`[${sessionId}] Session failed — reason: ${rawReason}, retryCount: ${newRetryCount}`);
@@ -547,25 +625,27 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       }
 
       // Network issue, WA update, etc. — reconnect with backoff
-      this.sessionInfo.set(sessionId, {
-        ...info,
+      const pending: SessionInfo = {
+        ...disconnectedInfo,
         status: 'disconnected',
-        lastDisconnectReason: safeReason,
         retryCount: newRetryCount,
-      });
-      await this.webhookService.fire('session.disconnected', sessionId, {
-        reason: safeReason,
-      });
+      };
+      this.sessionInfo.set(sessionId, pending);
 
       const delay = this.RETRY_DELAY_MS * Math.pow(2, info.retryCount); // exponential backoff
       console.log(
         `[${sessionId}] Reconnecting in ${delay}ms (attempt ${newRetryCount}/${maxAttempts})`,
       );
 
-      setTimeout(() => {
-        this.sessions.delete(sessionId);
-        this.initSocket(sessionId, info.proxy);
+      const timer = setTimeout(() => {
+        this.reconnectTimers.delete(sessionId);
+        const current = this.sessionInfo.get(sessionId);
+        if (!current || current.status !== 'disconnected' || this.deleting.has(sessionId)) return;
+        this.sessionInfo.set(sessionId, { ...current, status: 'connecting' });
+        void this.startSocket(sessionId, current.proxy);
       }, delay);
+      this.reconnectTimers.set(sessionId, timer);
+      await this.webhookService.fire('session.disconnected', sessionId, { reason: safeReason });
     }
   }
 
@@ -998,9 +1078,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         config: restoredConfig,
       });
 
-      this.initSocket(sessionId, restoredProxy).catch(err =>
-        console.error(`[Restore] Failed to init session ${sessionId}: ${err.message}`)
-      );
+      void this.startSocket(sessionId, restoredProxy);
     }
   }
 
@@ -1012,7 +1090,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     text: string,
     quotedMessageId?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
 
@@ -1023,7 +1101,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       options.quoted = quotedMsg ?? { key: { id: quotedMessageId } };
     }
 
-    const result = await sock.sendMessage(jid, { text }, options);
+    const result = await this.getSocket(sessionId).sendMessage(jid, { text }, options);
     return { messageId: result?.key?.id, status: 'sent' };
   }
 
@@ -1033,11 +1111,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     imageUrl: string,
     caption?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const imageBuffer = await resolveMediaBuffer(imageUrl, 10 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       image: imageBuffer,
       caption: caption || '',
     });
@@ -1050,11 +1128,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     videoUrl: string,
     caption?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const videoBuffer = await resolveMediaBuffer(videoUrl, 100 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       video: videoBuffer,
       caption: caption || '',
     });
@@ -1067,11 +1145,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     audioUrl: string,
     isVoiceNote: boolean = false,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const audioBuffer = await resolveMediaBuffer(audioUrl, 25 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       audio: audioBuffer,
       mimetype: this.audioMimetype(audioUrl, isVoiceNote),
       ptt: isVoiceNote,
@@ -1086,11 +1164,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     fileName: string,
     mimetype: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const docBuffer = await resolveMediaBuffer(docUrl, 100 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       document: docBuffer,
       fileName,
       mimetype,
@@ -1099,11 +1177,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
   }
 
   async sendSticker(sessionId: string, to: string, stickerUrl: string): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const stickerBuffer = await resolveMediaBuffer(stickerUrl, 10 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       sticker: stickerBuffer,
     });
     return { messageId: result?.key?.id, status: 'sent' };
@@ -1117,10 +1195,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     name?: string,
     address?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       location: {
         degreesLatitude: latitude,
         degreesLongitude: longitude,
@@ -1137,13 +1215,13 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     displayName: string,
     phoneNumber: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const normalizedPhone = phoneNumber.replace(/^\+/, '');
     const vcard =
       `BEGIN:VCARD\nVERSION:3.0\nFN:${displayName}\nTEL;type=CELL;type=VOICE;waid=${normalizedPhone}:+${normalizedPhone}\nEND:VCARD`;
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       contacts: {
         displayName,
         contacts: [{ displayName, vcard }],
@@ -1159,10 +1237,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     footer: string,
     buttons: { id: string; text: string }[],
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       text,
       footer,
       buttons: buttons.map((b) => ({
@@ -1183,10 +1261,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     buttonText: string,
     sections: { title: string; rows: { id: string; title: string; description?: string }[] }[],
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       text,
       title,
       footer: '',
@@ -1204,10 +1282,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     options: string[],
     selectableCount: number = 1,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       poll: {
         name,
         values: options,
@@ -1224,10 +1302,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     emoji: string,
     fromMe?: boolean,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       react: {
         text: emoji,
         // fromMe must be true to react to a message WE sent — otherwise WhatsApp
@@ -1245,12 +1323,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     gifUrl: string,
     caption?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     // WhatsApp doesn't support .gif — send as mp4 with gifPlayback flag
     const gifBuffer = await resolveMediaBuffer(gifUrl, 100 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       video: gifBuffer,
       caption: caption || '',
       gifPlayback: true,
@@ -1264,11 +1342,11 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     imageUrl: string,
     caption?: string,
   ): Promise<SendResult> {
-    const sock = this.getSocket(sessionId);
+    this.getSocket(sessionId);
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const viewOnceBuffer = await resolveMediaBuffer(imageUrl, 10 * 1024 * 1024);
-    const result = await sock.sendMessage(jid, {
+    const result = await this.getSocket(sessionId).sendMessage(jid, {
       image: viewOnceBuffer,
       caption: caption || '',
       viewOnce: true,

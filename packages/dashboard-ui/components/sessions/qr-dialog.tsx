@@ -14,6 +14,7 @@ interface Session {
   status: string
   qrCode?: string | null
   qrExpiresAt?: string | null
+  lastError?: string | null
 }
 
 export interface QrDialogProps {
@@ -227,7 +228,7 @@ export function QrDialog({
           <p className="text-sm text-destructive">
             {session.status === "qr_expired"
               ? "QR code expired. Please retry."
-              : "Session failed. Please retry."}
+              : session.lastError ?? "Session failed. Please retry."}
           </p>
           <Button onClick={handleRetry} disabled={retrying} variant="outline">
             {retrying ? "Retrying…" : "Retry"}

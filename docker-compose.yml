@@ -43,6 +43,9 @@ services:
       # Public UI base for links in emails (password reset, invites).
       DASHBOARD_UI_URL: ${DASHBOARD_UI_URL:-http://localhost:3004}
       DASHBOARD_PORT: "3000"
+      WA_PROXY_CONNECT_TIMEOUT_MS: ${WA_PROXY_CONNECT_TIMEOUT_MS:-10000}
+      WA_PROXY_RESPONSE_TIMEOUT_MS: ${WA_PROXY_RESPONSE_TIMEOUT_MS:-60000}
+      WA_PROXY_READ_TIMEOUT_MS: ${WA_PROXY_READ_TIMEOUT_MS:-30000}
       # Public base URL of this API — webhooks emit media download links here
       # instead of inlining base64. Leave empty to keep inline data URIs.
       MEDIA_BASE_URL: ${MEDIA_BASE_URL:-}
@@ -111,6 +114,7 @@ services:
     restart: unless-stopped
     environment:
       DASHBOARD_API_URL: http://dashboard-api:3000
+      DASHBOARD_SEND_TIMEOUT_MS: ${DASHBOARD_SEND_TIMEOUT_MS:-105000}
       WA_SERVER_INTERNAL_URL: http://wa-server:3001
       # Public URL of the WA Server (only for the Meta webhook callback shown in
       # the New-Session dialog). Leave empty unless you expose the Meta webhook.

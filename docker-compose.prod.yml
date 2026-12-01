@@ -41,6 +41,9 @@ services:
       # Public UI base for links in emails (password reset, invites).
       DASHBOARD_UI_URL: ${DASHBOARD_UI_URL}
       DASHBOARD_PORT: "3000"
+      WA_PROXY_CONNECT_TIMEOUT_MS: ${WA_PROXY_CONNECT_TIMEOUT_MS:-10000}
+      WA_PROXY_RESPONSE_TIMEOUT_MS: ${WA_PROXY_RESPONSE_TIMEOUT_MS:-60000}
+      WA_PROXY_READ_TIMEOUT_MS: ${WA_PROXY_READ_TIMEOUT_MS:-30000}
       # Public API URL — webhook media download links point here (e.g.
       # https://api.your-domain.com). Empty keeps base64 inline.
       MEDIA_BASE_URL: ${MEDIA_BASE_URL:-https://${DASHBOARD_API_DOMAIN}}
@@ -133,6 +136,7 @@ services:
     restart: unless-stopped
     environment:
       DASHBOARD_API_URL: http://dashboard-api:3000
+      DASHBOARD_SEND_TIMEOUT_MS: ${DASHBOARD_SEND_TIMEOUT_MS:-105000}
       WA_SERVER_INTERNAL_URL: http://wa-server:3001
       # Public URL of the WA Server — used only to auto-fill the Meta webhook
       # callback URL in the New-Session dialog. Set to https://${WA_SERVER_DOMAIN}.

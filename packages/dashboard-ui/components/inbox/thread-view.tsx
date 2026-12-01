@@ -37,7 +37,7 @@ function ImageView({ src, alt }: { src: string; alt: string }) {
     <>
       <button type="button" onClick={() => setOpen(true)} className="block cursor-zoom-in">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={src} alt={alt} className="max-h-64 max-w-full rounded-md object-cover" />
+        <img src={src} alt={alt} loading="lazy" className="max-h-64 max-w-full rounded-md object-cover" />
       </button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent showCloseButton className="max-w-3xl gap-2">
@@ -64,7 +64,7 @@ function VideoView({ src }: { src: string }) {
   return (
     <div className="relative w-fit">
       {/* eslint-disable-next-line jsx-a11y/media-has-caption */}
-      <video src={src} controls className="max-h-72 max-w-full rounded-md" />
+      <video src={src} controls preload="none" className="max-h-72 max-w-full rounded-md" />
       <button
         type="button"
         onClick={() => setOpen(true)}
@@ -319,7 +319,7 @@ function MsgMenu({ m, onForward }: { m: InboxMessage; onForward: (m: InboxMessag
   )
 }
 
-function Bubble({
+const Bubble = React.memo(function Bubble({
   m,
   onReact,
   onForward,
@@ -357,12 +357,15 @@ function Bubble({
       {!m.fromMe && onForward && <MsgMenu m={m} onForward={onForward} />}
     </div>
   )
-}
+})
 
 export function ThreadView({
   conversation,
   messages,
   loading,
+  hasOlder,
+  loadingOlder,
+  onLoadOlder,
   onResolveToggle,
   onReact,
   onForward,
@@ -373,6 +376,9 @@ export function ThreadView({
   conversation: Conversation
   messages: InboxMessage[]
   loading: boolean
+  hasOlder: boolean
+  loadingOlder: boolean
+  onLoadOlder: () => void
   onResolveToggle: () => void
   onReact?: (m: InboxMessage, emoji: string) => void
   onForward?: (m: InboxMessage) => void
@@ -443,6 +449,12 @@ export function ThreadView({
 
       {/* messages */}
       <div ref={scrollRef} onScroll={onScroll} className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        {hasOlder && (
+          <div className="mb-3 flex justify-center [overflow-anchor:none]">
+            <Button variant="outline" size="sm" disabled={loadingOlder}
+              onClick={onLoadOlder}>{loadingOlder ? "Loading…" : "Load older messages"}</Button>
+          </div>
+        )}
         {loading ? (
           <div className="flex flex-col gap-3">
             {Array.from({ length: 5 }).map((_, i) => (

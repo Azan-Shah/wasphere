@@ -45,6 +45,7 @@ export interface Session {
   phoneNumber?: string | null
   name?: string | null
   connectedAt?: string | null
+  lastError?: string | null
   proxy?: string | null
   config?: { provider?: string | null } | null
 }
@@ -228,6 +229,7 @@ export function SessionsTable({ initialSessions }: SessionsTableProps) {
                     <StatusDot status={session.status} />
                     {session.status}
                   </Badge>
+                  {session.lastError && <p className="mt-1 max-w-64 text-xs text-muted-foreground">{session.lastError}</p>}
                 </TableCell>
                 <TableCell className="text-xs text-zinc-400 font-light tabular-nums">{formatDate(session.connectedAt)}</TableCell>
                 <TableCell className="font-mono text-xs">

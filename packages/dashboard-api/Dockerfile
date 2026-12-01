@@ -2,7 +2,7 @@ FROM node:20-alpine AS builder
 WORKDIR /repo
 RUN apk add --no-cache python3 make g++ && npm install -g pnpm@9 --quiet
 
-# Flat node_modules so @prisma/client resolves the custom output path correctly
+# Match the workspace dependency layout.
 RUN echo "node-linker=hoisted" > .npmrc
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./

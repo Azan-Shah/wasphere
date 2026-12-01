@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -93,7 +93,7 @@ export class ContactsService {
 
     const rows = await this.prisma.contact.findMany({
       where,
-      orderBy: { updatedAt: 'desc' },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
       take: take + 1,
       ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),
       select: SELECT,
@@ -192,20 +192,36 @@ export class ContactsService {
 
     const tag = dto.tag?.trim();
     if (!tag) throw new BadRequestException('Tag is required');
-    const rows = await this.prisma.contact.findMany({
-      where: { workspaceId, id: { in: ids } },
-      select: { id: true, tags: true },
-    });
-    await this.prisma.$transaction(
-      rows.map((c) => {
-        const next =
-          dto.action === 'addTag'
-            ? sanitizeTags([...c.tags, tag])
-            : c.tags.filter((t) => t.toLowerCase() !== tag.toLowerCase());
-        return this.prisma.contact.update({ where: { id: c.id }, data: { tags: next } });
-      }),
-    );
-    return { ok: true, affected: rows.length };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await this.prisma.$transaction(async (tx) => {
+          const rows = await tx.contact.findMany({
+            where: { workspaceId, id: { in: ids } },
+            select: { id: true, tags: true },
+          });
+          const groups = new Map<string, { tags: string[]; ids: string[] }>();
+          for (const row of rows) {
+            const next = dto.action === 'addTag'
+              ? sanitizeTags([...row.tags, tag])
+              : row.tags.filter((value) => value.toLowerCase() !== tag.toLowerCase());
+            const key = JSON.stringify(next);
+            const group = groups.get(key) ?? { tags: next, ids: [] };
+            group.ids.push(row.id);
+            groups.set(key, group);
+          }
+          for (const group of groups.values()) {
+            await tx.contact.updateMany({
+              where: { workspaceId, id: { in: group.ids } },
+              data: { tags: group.tags },
+            });
+          }
+          return { ok: true, affected: rows.length };
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      } catch (error) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2034') throw error;
+      }
+    }
+    throw new ConflictException('Contacts changed during the bulk update. Try again.');
   }
 
   /**
@@ -270,7 +286,7 @@ export class ContactsService {
     if (ids && ids.length) where.id = { in: [...new Set(ids)].slice(0, 10000) };
     const rows = await this.prisma.contact.findMany({
       where,
-      orderBy: { updatedAt: 'desc' },
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
       take: 10000,
       select: SELECT,
     });

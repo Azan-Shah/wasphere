@@ -80,5 +80,13 @@ version on success.
 | `CORS_ORIGIN` | both | Allowed browser origin — never `*` |
 | `WA_SERVER_INTERNAL_URL` | dashboard-ui | Default WA Server URL (see above) |
 | `DASHBOARD_API_URL` | dashboard-ui | Where the UI reaches the Dashboard API |
+| `WA_PROXY_CONNECT_TIMEOUT_MS` | dashboard-api | Connect budget in milliseconds, including DNS/TCP/TLS. Default `10000`. |
+| `WA_PROXY_RESPONSE_TIMEOUT_MS` | dashboard-api | Time from connection until WA Server response headers, including request upload and processing. Default `60000`. |
+| `WA_PROXY_READ_TIMEOUT_MS` | dashboard-api | Time from upstream headers until the response body ends. Default `30000`. |
+| `DASHBOARD_SEND_TIMEOUT_MS` | dashboard-ui | Socket idle limit for sends from the dashboard. Default `105000`. |
+
+The default and production Compose files pass these timeout variables from the project `.env`.
+If a document send times out while waiting for the acknowledgment, confirm delivery before resubmitting it.
+An upstream timeout can occur after WhatsApp accepted the message.
 
 Full lists with defaults live in each package's `.env.example`.

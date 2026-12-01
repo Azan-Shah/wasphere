@@ -149,7 +149,7 @@ export function MessagesPanel({ sessions, sessionsError }: MessagesPanelProps) {
   const [bulkSubmitting, setBulkSubmitting] = React.useState(false)
   const [bulkErrors, setBulkErrors] = React.useState<Partial<Record<"recipients" | "text", string>>>({})
   const [bulkJob, setBulkJob] = React.useState<BulkJob | null>(null)
-  const [pollingJobId, setPollingJobId] = React.useState<string | null>(null)
+  const [pollingJob, setPollingJob] = React.useState<{ id: string; sessionId: string } | null>(null)
 
   const intervalRef = React.useRef<ReturnType<typeof setInterval> | null>(null)
   const isFetchingRef = React.useRef(false)
@@ -161,28 +161,28 @@ export function MessagesPanel({ sessions, sessionsError }: MessagesPanelProps) {
     if (intervalRef.current !== null) { clearInterval(intervalRef.current); intervalRef.current = null }
   }
 
-  const pollJob = React.useCallback(async (jobId: string) => {
+  const pollJob = React.useCallback(async ({ id, sessionId }: { id: string; sessionId: string }) => {
     if (isFetchingRef.current) return
     isFetchingRef.current = true
     try {
-      const res = await fetch(`/api/messages/bulk/${jobId}`)
-      if (!res.ok) { clearPoller(); setPollingJobId(null); toast.error("Failed to fetch job status."); return }
+      const res = await fetch(`/api/messages/bulk/${encodeURIComponent(id)}?sessionId=${encodeURIComponent(sessionId)}`)
+      if (!res.ok) { clearPoller(); setPollingJob(null); toast.error("Failed to fetch job status."); return }
       const job: BulkJob = (await res.json()) as BulkJob
       setBulkJob(job)
-      if (job.status === "completed") { clearPoller(); setPollingJobId(null); toast.success("Bulk send completed.") }
-      else if (job.status === "failed") { clearPoller(); setPollingJobId(null); toast.error("Bulk send failed.") }
+      if (job.status === "completed") { clearPoller(); setPollingJob(null); toast.success("Bulk send completed.") }
+      else if (job.status === "failed") { clearPoller(); setPollingJob(null); toast.error("Bulk send failed.") }
     } catch {
-      clearPoller(); setPollingJobId(null); toast.error("Could not reach the server.")
+      clearPoller(); setPollingJob(null); toast.error("Could not reach the server.")
     } finally { isFetchingRef.current = false }
   }, [])
 
   React.useEffect(() => {
-    if (!pollingJobId) return
+    if (!pollingJob) return
     isFetchingRef.current = false
-    pollJob(pollingJobId)
-    intervalRef.current = setInterval(() => pollJob(pollingJobId), 3000)
+    pollJob(pollingJob)
+    intervalRef.current = setInterval(() => pollJob(pollingJob), 3000)
     return () => { clearPoller() }
-  }, [pollingJobId, pollJob])
+  }, [pollingJob, pollJob])
 
   const handleFormSubmit = async (body: Record<string, unknown>) => {
     if (!to.trim()) { setToError("Recipient is required."); return }
@@ -233,7 +233,7 @@ export function MessagesPanel({ sessions, sessionsError }: MessagesPanelProps) {
       const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
       if (!res.ok) { toast.error(typeof data.message === "string" ? data.message : "Failed to start bulk send."); return }
       const jobId = typeof data.jobId === "string" ? data.jobId : typeof data.id === "string" ? data.id : ""
-      if (jobId) { setPollingJobId(jobId); setBulkJob(data as BulkJob); toast.success("Bulk job started.") }
+      if (jobId) { setPollingJob({ id: jobId, sessionId: selectedSessionId }); setBulkJob(data as BulkJob); toast.success("Bulk job started.") }
       else { toast.success("Bulk send initiated.") }
     } catch { toast.error("Could not reach the server.") }
     finally { setBulkSubmitting(false) }
@@ -443,7 +443,7 @@ export function MessagesPanel({ sessions, sessionsError }: MessagesPanelProps) {
                     <p className="text-xs text-muted-foreground">Recommended 2–5 s to avoid rate limits.</p>
                   </div>
 
-                  <Button type="submit" disabled={bulkSubmitting || pollingJobId !== null} className="w-fit">
+                  <Button type="submit" disabled={bulkSubmitting || pollingJob !== null} className="w-fit">
                     {bulkSubmitting ? "Starting…" : "Send to All"}
                   </Button>
 

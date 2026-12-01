@@ -25,6 +25,7 @@ import { BulkMessageDto } from './dto/bulk-message.dto';
 import { BulkJob } from './bulk-message.types';
 
 @ApiTags('Messages')
+@ApiResponse({ status: 503, description: 'Known Baileys session is offline (SESSION_NOT_CONNECTED).' })
 @Controller('sessions/:sessionId/messages')
 @UseGuards(RateLimitGuard)
 @UseInterceptors(OutboundEventInterceptor)

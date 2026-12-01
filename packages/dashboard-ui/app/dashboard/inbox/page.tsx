@@ -25,5 +25,5 @@ export default async function InboxPage() {
     token,
   )
 
-  return <InboxView initialConversations={data?.items ?? []} />
+  return <InboxView initialPage={data ?? { items: [], nextCursor: null }} />
 }

@@ -30,11 +30,11 @@ export async function POST(request: Request) {
   if (!workspaceId) return wsError!
 
   const isImage = Boolean(imageUrl)
-  const endpoint = isImage ? "send-image" : "send-text"
-  const upstreamBody = isImage ? { to, imageUrl, caption: caption ?? "" } : { to, text }
+  const endpoint = isImage ? "image" : "text"
+  const upstreamBody = isImage ? { to, url: imageUrl, caption: caption ?? "" } : { to, text }
 
   const { data, status } = await serverPost(
-    `/workspaces/${workspaceId}/proxy/api/sessions/${sessionId}/${endpoint}`,
+    `/workspaces/${workspaceId}/proxy/api/sessions/${encodeURIComponent(sessionId)}/messages/${endpoint}`,
     token,
     upstreamBody
   )

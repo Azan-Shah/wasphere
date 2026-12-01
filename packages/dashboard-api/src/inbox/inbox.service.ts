@@ -68,8 +68,8 @@ export class InboxService {
     const where: Prisma.ConversationWhereInput = { workspaceId };
     if (q.status) where.status = q.status;
     if (q.sessionId) where.sessionId = q.sessionId;
-    if (q.q) {
-      const term = q.q.trim();
+    const term = q.q?.trim();
+    if (term) {
       const digits = term.replace(/[^0-9]/g, '');
       where.OR = [
         { lastPreview: { contains: term, mode: 'insensitive' } },
@@ -110,7 +110,11 @@ export class InboxService {
     q: ListMessagesQueryDto,
   ) {
     await this.assertMember(workspaceId, userId);
-    await this.loadConversation(workspaceId, conversationId); // 404 + IDOR guard
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { id: conversationId, workspaceId },
+      select: { id: true },
+    });
+    if (!conversation) throw new NotFoundException('Conversation not found');
     const take = q.limit ?? 50;
 
     const rows = await this.prisma.message.findMany({

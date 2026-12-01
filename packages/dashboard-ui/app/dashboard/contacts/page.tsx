@@ -92,7 +92,10 @@ export default function ContactsPage() {
   const [search, setSearch] = React.useState("")
   const [activeTag, setActiveTag] = React.useState<string | null>(null)
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
-  const loadedOnce = React.useRef(false)
+  const [pageCursors, setPageCursors] = React.useState<(string | null)[]>([null])
+  const [nextCursor, setNextCursor] = React.useState<string | null>(null)
+  const requestRef = React.useRef<AbortController | null>(null)
+  const tagRequestRef = React.useRef<AbortController | null>(null)
 
   // Edit dialog
   const [editing, setEditing] = React.useState<Contact | null>(null)
@@ -112,32 +115,65 @@ export default function ContactsPage() {
   const [importPreview, setImportPreview] = React.useState<{ fileName: string; rows: ImportRow[]; invalid: number } | null>(null)
   const [importing, setImporting] = React.useState(false)
 
-  const load = React.useCallback(async (q: string, tag: string | null) => {
-    if (!loadedOnce.current) setLoading(true)
+  const load = React.useCallback(async (q: string, tag: string | null, cursors: (string | null)[]) => {
+    requestRef.current?.abort()
+    const request = new AbortController()
+    requestRef.current = request
+    setLoading(true)
     try {
       const qs = new URLSearchParams({ limit: "100" })
       if (q.trim()) qs.set("search", q.trim())
       if (tag) qs.set("tag", tag)
-      const [list, tags] = await Promise.all([
-        fetch(`/api/contacts?${qs}`).then((r) => r.json()).catch(() => ({})),
-        fetch(`/api/contacts/tags`).then((r) => r.json()).catch(() => []),
-      ])
-      setContacts(Array.isArray(list?.items) ? list.items : [])
-      setAllTags(Array.isArray(tags) ? tags : [])
+      const cursor = cursors.at(-1)
+      if (cursor) qs.set("cursor", cursor)
+      const res = await fetch(`/api/contacts?${qs}`, { signal: request.signal })
+      if (!res.ok) throw new Error("Could not load contacts.")
+      const list: { items: Contact[]; nextCursor: string | null } = await res.json()
+      if (request.signal.aborted) return
+      setContacts(list.items ?? [])
+      setPageCursors(cursors)
+      setNextCursor(list.nextCursor ?? null)
+      setSelected(new Set())
     } catch {
-      toast.error("Could not load contacts.")
+      if (!request.signal.aborted) toast.error("Could not load contacts.")
     } finally {
-      loadedOnce.current = true
-      setLoading(false)
+      if (!request.signal.aborted) setLoading(false)
     }
   }, [])
 
+  const loadTags = React.useCallback(async () => {
+    tagRequestRef.current?.abort()
+    const request = new AbortController()
+    tagRequestRef.current = request
+    try {
+      const res = await fetch("/api/contacts/tags", { signal: request.signal })
+      const tags: unknown = res.ok ? await res.json() : null
+      if (!request.signal.aborted && Array.isArray(tags)) setAllTags(tags)
+    } catch { /* Keep current tags. */ }
+  }, [])
+
   React.useEffect(() => {
-    const t = setTimeout(() => void load(search, activeTag), search ? 250 : 0)
-    return () => clearTimeout(t)
+    void loadTags()
+    return () => tagRequestRef.current?.abort()
+  }, [loadTags])
+
+  React.useEffect(() => {
+    setLoading(true)
+    setContacts([])
+    setNextCursor(null)
+    setPageCursors([null])
+    setSelected(new Set())
+    const timer = setTimeout(() => void load(search, activeTag, [null]), search ? 250 : 0)
+    return () => {
+      clearTimeout(timer)
+      requestRef.current?.abort()
+    }
   }, [load, search, activeTag])
 
-  const refresh = () => void load(search, activeTag)
+  const refresh = () => {
+    void load(search, activeTag, [null])
+    void loadTags()
+  }
 
   // ── Edit ───────────────────────────────────────────────────────────────
   const openEdit = (c: Contact) => { setEditing(c); setDraft({ savedName: c.savedName ?? "", tags: c.tags ?? [], notes: c.notes ?? "" }) }
@@ -153,7 +189,7 @@ export default function ContactsPage() {
       if (!res.ok) { toast.error(updated?.message ?? "Could not save."); return }
       setContacts((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
       toast.success("Contact saved"); setEditing(null)
-      void load(search, activeTag) // refresh tag filter
+      refresh()
     } catch { toast.error("Could not reach the server.") }
     finally { setSaving(false) }
   }
@@ -283,7 +319,7 @@ export default function ContactsPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-2xl font-semibold">Contacts</h1>
         <div className="flex items-center gap-2">
-          <span className="text-sm text-muted-foreground">{contacts.length} contact{contacts.length === 1 ? "" : "s"}</span>
+          <span className="text-sm text-muted-foreground">{contacts.length} shown</span>
           <input ref={fileInputRef} type="file" accept=".csv,text/csv" className="hidden"
             onChange={(e) => { const f = e.target.files?.[0]; if (f) onFile(f); e.target.value = "" }} />
           <Button variant="outline" size="sm" className="gap-1.5" onClick={() => fileInputRef.current?.click()}><Upload className="size-4" /> Import</Button>
@@ -360,6 +396,16 @@ export default function ContactsPage() {
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {(pageCursors.length > 1 || nextCursor) && (
+        <div className="flex items-center justify-end gap-2">
+          <Button variant="outline" size="sm" disabled={loading || pageCursors.length === 1}
+            onClick={() => void load(search, activeTag, pageCursors.slice(0, -1))}>Previous</Button>
+          <span className="text-sm text-muted-foreground">Page {pageCursors.length}</span>
+          <Button variant="outline" size="sm" disabled={loading || !nextCursor}
+            onClick={() => void load(search, activeTag, [...pageCursors, nextCursor])}>Next</Button>
         </div>
       )}
 

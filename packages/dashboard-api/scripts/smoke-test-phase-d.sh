@@ -245,7 +245,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 API_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 node -e "
-const { PrismaClient } = require('$API_DIR/node_modules/.prisma/client');
+const { PrismaClient } = require(require.resolve('@prisma/client', { paths: ['$API_DIR'] }));
 const p = new PrismaClient();
 p.webhook.update({ where:{id:'$WH_FAIL_ID'}, data:{failureCount:49} })
   .then(()=>p.\$disconnect())

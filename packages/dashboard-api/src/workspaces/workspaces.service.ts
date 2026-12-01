@@ -247,7 +247,6 @@ export class WorkspacesService implements OnApplicationBootstrap {
     });
     if (!membership) throw new ForbiddenException('Not a member of this workspace');
 
-    const MESSAGE_PATTERN = /\/messages\/([^/?]+)/;
     const now = new Date();
 
     // Time boundaries
@@ -259,50 +258,28 @@ export class WorkspacesService implements OnApplicationBootstrap {
     const todayStart = new Date(now);
     todayStart.setUTCHours(0, 0, 0, 0);
 
-    const [
-      count24hSuccess,
-      countPrev24hSuccess,
-      count24hFailed,
-      recentMsgLogs,
-      recentAll,
-    ] = await Promise.all([
-      // Messages last 24h, 2xx
-      this.prisma.auditLog.count({
-        where: {
-          endpoint: { contains: '/messages/' },
-          method: 'POST',
-          statusCode: { gte: 200, lt: 300 },
-          timestamp: { gte: since24h },
-        },
-      }),
-      // Messages 24-48h ago, 2xx (for trend)
-      this.prisma.auditLog.count({
-        where: {
-          endpoint: { contains: '/messages/' },
-          method: 'POST',
-          statusCode: { gte: 200, lt: 300 },
-          timestamp: { gte: since48h, lt: since24h },
-        },
-      }),
-      // Failed message sends last 24h
-      this.prisma.auditLog.count({
-        where: {
-          endpoint: { contains: '/messages/' },
-          method: 'POST',
-          statusCode: { gte: 400 },
-          timestamp: { gte: since24h },
-        },
-      }),
-      // Successful message logs last 7 days (for day buckets + type breakdown)
-      this.prisma.auditLog.findMany({
-        where: {
-          endpoint: { contains: '/messages/' },
-          method: 'POST',
-          statusCode: { gte: 200, lt: 300 },
-          timestamp: { gte: since7d },
-        },
-        select: { endpoint: true, timestamp: true },
-      }),
+    const [messageGroups, recentAll] = await Promise.all([
+      this.prisma.$queryRaw<{
+        day: string;
+        type: string | null;
+        successful: bigint;
+        latest: bigint;
+        previous: bigint;
+        failed: bigint;
+      }[]>(Prisma.sql`
+        SELECT to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+          CASE WHEN timestamp >= ${todayStart}
+            THEN COALESCE(substring(endpoint FROM '/messages/([^/?]+)'), 'other') END AS type,
+          count(*) FILTER (WHERE status_code >= 200 AND status_code < 300) AS successful,
+          count(*) FILTER (WHERE status_code >= 200 AND status_code < 300
+            AND timestamp >= ${since24h}) AS latest,
+          count(*) FILTER (WHERE status_code >= 200 AND status_code < 300
+            AND timestamp >= ${since48h} AND timestamp < ${since24h}) AS previous,
+          count(*) FILTER (WHERE status_code >= 400 AND timestamp >= ${since24h}) AS failed
+        FROM audit_logs
+        WHERE timestamp >= ${since7d} AND method = 'POST' AND endpoint LIKE '%/messages/%'
+        GROUP BY 1, 2
+      `),
       // Recent 8 audit entries (all methods) for activity feed
       this.prisma.auditLog.findMany({
         orderBy: { timestamp: 'desc' },
@@ -319,20 +296,21 @@ export class WorkspacesService implements OnApplicationBootstrap {
       d.setUTCDate(d.getUTCDate() - i);
       buckets[d.toISOString().slice(0, 10)] = 0;
     }
-    for (const log of recentMsgLogs) {
-      const key = new Date(log.timestamp).toISOString().slice(0, 10);
-      if (key in buckets) buckets[key]++;
-    }
-
-    // eventsToday — type breakdown from today's message logs
-    const todayMsgLogs = recentMsgLogs.filter(
-      (l) => new Date(l.timestamp) >= todayStart,
-    );
-    const byTypeRaw: Record<string, number> = {};
-    for (const log of todayMsgLogs) {
-      const m = MESSAGE_PATTERN.exec(log.endpoint);
-      const type = m?.[1] ?? 'other';
-      byTypeRaw[type] = (byTypeRaw[type] ?? 0) + 1;
+    let count24hSuccess = 0;
+    let countPrev24hSuccess = 0;
+    let count24hFailed = 0;
+    let countToday = 0;
+    const byTypeRaw: Record<string, number> = Object.create(null);
+    for (const group of messageGroups) {
+      const successful = Number(group.successful);
+      if (Object.prototype.hasOwnProperty.call(buckets, group.day)) buckets[group.day] += successful;
+      count24hSuccess += Number(group.latest);
+      countPrev24hSuccess += Number(group.previous);
+      count24hFailed += Number(group.failed);
+      if (group.type !== null && successful > 0) {
+        countToday += successful;
+        byTypeRaw[group.type] = (byTypeRaw[group.type] ?? 0) + successful;
+      }
     }
 
     // successRate
@@ -343,7 +321,7 @@ export class WorkspacesService implements OnApplicationBootstrap {
       messages24h: { count: count24hSuccess, previousDayCount: countPrev24hSuccess },
       successRate24h: { percentage: successPct, failed: count24hFailed },
       eventsToday: {
-        count: todayMsgLogs.length,
+        count: countToday,
         byType: byTypeRaw,
       },
       messages7d: Object.entries(buckets).map(([date, count]) => ({ date, count })),

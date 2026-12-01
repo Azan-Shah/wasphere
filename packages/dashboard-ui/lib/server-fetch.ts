@@ -20,7 +20,8 @@ function rawRequest(
   url: string,
   method: Method,
   headers: Record<string, string>,
-  body?: string
+  body?: string,
+  timeoutMs = 15_000,
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url)
@@ -43,13 +44,15 @@ function rawRequest(
       },
       (res) => {
         let data = ""
-        res.on("data", (chunk: Buffer) => { data += chunk.toString() })
+        res.setEncoding("utf8")
+        res.on("data", (chunk: string) => { data += chunk })
+        res.on("error", reject)
         res.on("end", () => resolve({ status: res.statusCode ?? 200, body: data }))
       }
     )
 
     req.on("error", reject)
-    req.setTimeout(15000, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy(new Error("server-fetch timeout"))
     })
 
@@ -74,12 +77,20 @@ export async function apiRequest<T = unknown>(
     const r = demoApiResponse(path, method)
     return { ok: r.ok, status: r.status, data: r.data as T }
   }
+  const send = method === "POST" &&
+    (/^\/workspaces\/[^/]+\/proxy\/api\/sessions\/[^/]+\/messages\//.test(path) ||
+      /^\/workspaces\/[^/]+\/conversations(?:\/[^/]+\/messages)?$/.test(path))
+  const configured = Number(process.env.DASHBOARD_SEND_TIMEOUT_MS ?? "105000")
+  const timeoutMs = send && Number.isSafeInteger(configured) && configured > 0 && configured <= 2_147_483_647
+    ? configured
+    : send ? 105_000 : 15_000
   try {
     const { status, body: raw } = await rawRequest(
       `${API_BASE}${path}`,
       method,
       { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      body !== undefined ? JSON.stringify(body) : undefined
+      body !== undefined ? JSON.stringify(body) : undefined,
+      timeoutMs,
     )
     const ok = status >= 200 && status < 300
     try {

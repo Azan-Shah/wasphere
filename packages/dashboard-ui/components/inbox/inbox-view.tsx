@@ -17,6 +17,7 @@ import { ThreadView } from "./thread-view"
 import { Composer, type ComposerCapabilities } from "./composer"
 import { ContactPanel } from "./contact-panel"
 import { ForwardDialog } from "./forward-dialog"
+import { useThreadMessages } from "./use-thread-messages"
 import type { Conversation, ConversationStatus, InboxMessage, OutboundReply, Paginated } from "./types"
 
 const SOUND_KEY = "wasphere.inbox.soundEnabled"
@@ -37,14 +38,16 @@ function beep() {
   } catch { /* ignore */ }
 }
 
-export function InboxView({ initialConversations }: { initialConversations: Conversation[] }) {
-  const [conversations, setConversations] = React.useState<Conversation[]>(initialConversations)
+export function InboxView({ initialPage }: { initialPage: Paginated<Conversation> }) {
+  const [conversations, setConversations] = React.useState<Conversation[]>(initialPage.items)
   const [listLoading, setListLoading] = React.useState(false)
+  const [nextCursor, setNextCursor] = React.useState(initialPage.nextCursor)
+  const [pageCursors, setPageCursors] = React.useState<(string | null)[]>([null])
+  const pageCursorsRef = React.useRef(pageCursors)
+  const initialFilters = React.useRef(true)
   const [statusTab, setStatusTab] = React.useState<ConversationStatus>("OPEN")
   const [search, setSearch] = React.useState("")
   const [selected, setSelected] = React.useState<Conversation | null>(null)
-  const [messages, setMessages] = React.useState<InboxMessage[]>([])
-  const [msgLoading, setMsgLoading] = React.useState(false)
   const [sending, setSending] = React.useState(false)
   const [showContact, setShowContact] = React.useState(true)
   const [connected, setConnected] = React.useState(false)
@@ -64,6 +67,10 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
   const [ncSending, setNcSending] = React.useState(false)
 
   const selectedId = selected?.id ?? null
+  const thread = useThreadMessages(selectedId)
+  const { messages } = thread
+  const listRequest = React.useRef<AbortController | null>(null)
+  const refreshTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const selectedIdRef = React.useRef<string | null>(null)
   selectedIdRef.current = selectedId
   const mutedIdsRef = React.useRef(mutedIds)
@@ -119,62 +126,98 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
     })
   }
 
-  const refreshList = React.useCallback(async (opts?: { silent?: boolean }) => {
+  const refreshList = React.useCallback(async (opts?: { silent?: boolean; cursors?: (string | null)[] }) => {
+    const cursors = opts?.cursors ?? pageCursorsRef.current
+    listRequest.current?.abort()
+    const request = new AbortController()
+    listRequest.current = request
     if (!opts?.silent) setListLoading(true)
     const qs = new URLSearchParams({ status: statusTab, limit: "50" })
     if (search.trim()) qs.set("q", search.trim())
     if (sessionFilter) qs.set("sessionId", sessionFilter)
+    const cursor = cursors.at(-1)
+    if (cursor) qs.set("cursor", cursor)
     try {
-      const res = await fetch(`/api/inbox/conversations?${qs}`)
+      const res = await fetch(`/api/inbox/conversations?${qs}`, { signal: request.signal })
+      if (!res.ok) return
       const data = (await res.json()) as Paginated<Conversation>
+      if (request.signal.aborted) return
       setConversations(data.items ?? [])
+      setNextCursor(data.nextCursor ?? null)
+      pageCursorsRef.current = cursors
+      setPageCursors(cursors)
       // keep the session-filter dropdown populated from all sessions that have
       // chats (only when viewing the universal inbox, so we never lose options).
       if (!sessionFilter && !search.trim()) {
         setSessions((prev) => {
           const ids = new Set(prev)
           for (const c of data.items ?? []) ids.add(c.sessionId)
-          return [...ids]
+          return ids.size === prev.length ? prev : [...ids]
         })
       }
     } catch { /* keep current */ }
-    finally { setListLoading(false) }
+    finally {
+      if (listRequest.current === request) {
+        listRequest.current = null
+        if (!request.signal.aborted) setListLoading(false)
+      }
+    }
   }, [statusTab, search, sessionFilter])
 
-  // refetch list when tab or (debounced) search changes
+  // Filters cancel in-flight work, including refreshes queued by the old filter.
   React.useEffect(() => {
-    const t = setTimeout(() => { void refreshList() }, search ? 250 : 0)
-    return () => clearTimeout(t)
-  }, [refreshList, search])
+    let t: ReturnType<typeof setTimeout> | undefined
+    // The server already supplied the page for the initial filters.
+    if (!initialFilters.current) {
+      pageCursorsRef.current = [null]
+      setConversations([])
+      setPageCursors([null])
+      setNextCursor(null)
+      setListLoading(true)
+      t = setTimeout(() => { void refreshList() }, search ? 250 : 0)
+    }
+    return () => {
+      clearTimeout(t)
+      if (refreshTimer.current) clearTimeout(refreshTimer.current)
+      refreshTimer.current = null
+      listRequest.current?.abort()
+    }
+  }, [refreshList, search, statusTab, sessionFilter])
 
-  const loadMessages = React.useCallback(async (cid: string, opts?: { silent?: boolean }) => {
-    if (!opts?.silent) setMsgLoading(true)
-    try {
-      const res = await fetch(`/api/inbox/conversations/${cid}/messages?limit=50`)
-      const data = (await res.json()) as Paginated<InboxMessage>
-      setMessages(data.items ?? [])
-    } catch { /* */ }
-    finally { setMsgLoading(false) }
-  }, [])
+  const pendingThreadRefresh = React.useRef(false)
+  const refreshThread = thread.refresh
+  const scheduleRefresh = React.useCallback((includeThread: boolean) => {
+    pendingThreadRefresh.current ||= includeThread
+    if (refreshTimer.current) return
+    const flush = () => {
+      if (listRequest.current) {
+        refreshTimer.current = setTimeout(flush, 200)
+        return
+      }
+      refreshTimer.current = null
+      void refreshList({ silent: true })
+      const activeId = selectedIdRef.current
+      if (pendingThreadRefresh.current && activeId) void refreshThread(activeId)
+      pendingThreadRefresh.current = false
+    }
+    refreshTimer.current = setTimeout(flush, 200)
+  }, [refreshList, refreshThread])
 
   const openConversation = React.useCallback(async (c: Conversation) => {
     setSelected(c)
-    void loadMessages(c.id)
     if (c.unreadCount > 0) {
       await fetch(`/api/inbox/conversations/${c.id}/read`, { method: "POST" }).catch(() => null)
       setConversations((prev) => prev.map((x) => (x.id === c.id ? { ...x, unreadCount: 0 } : x)))
     }
-  }, [loadMessages])
+  }, [])
 
   // ── realtime ──────────────────────────────────────────────────────────────
   useInboxStream({
     onConnectionChange: setConnected,
     onMessageNew: (ev) => {
-      void refreshList({ silent: true })
-      const activeId = selectedIdRef.current
-      if (ev.conversationId === activeId) {
-        void loadMessages(activeId, { silent: true })
-      } else if (
+      const isActive = ev.conversationId === selectedIdRef.current
+      scheduleRefresh(isActive)
+      if (!isActive &&
         sound &&
         !mutedIdsRef.current.has(ev.conversationId ?? "") &&
         document.visibilityState !== "visible"
@@ -182,19 +225,21 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
         beep()
       }
     },
-    onConversationUpdate: () => { void refreshList({ silent: true }) },
-    onMessageStatus: () => {
-      const activeId = selectedIdRef.current
-      if (activeId) void loadMessages(activeId, { silent: true })
+    onConversationUpdate: () => scheduleRefresh(false),
+    onMessageStatus: ({ payload }) => {
+      const { waMessageId, status } = payload ?? {}
+      if (typeof waMessageId === "string" && (status === "SENT" || status === "DELIVERED" || status === "READ")) {
+        thread.applyStatus(waMessageId, status)
+      }
     },
-    onPollFallback: () => { void refreshList({ silent: true }) },
+    onPollFallback: () => scheduleRefresh(true),
   })
 
-  const sendReply = async (reply: OutboundReply): Promise<boolean> => {
-    if (!selected) return false
+  const sendReply = React.useCallback(async (reply: OutboundReply): Promise<boolean> => {
+    if (!selectedId) return false
     setSending(true)
     try {
-      const res = await fetch(`/api/inbox/conversations/${selected.id}/messages`, {
+      const res = await fetch(`/api/inbox/conversations/${selectedId}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(reply),
@@ -203,8 +248,7 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
         toast.error(res.status === 503 ? "Session disconnected — reconnect to send." : "Could not send reply.")
         return false
       }
-      await loadMessages(selected.id, { silent: true })
-      void refreshList({ silent: true })
+      scheduleRefresh(selectedId === selectedIdRef.current)
       return true
     } catch {
       toast.error("Could not send reply.")
@@ -212,7 +256,7 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
     } finally {
       setSending(false)
     }
-  }
+  }, [selectedId, scheduleRefresh])
 
   const openNewChat = () => {
     setNcSession((s) => s || sessionFilter || sessions[0] || "")
@@ -220,12 +264,12 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
   }
 
   // Start a chat with a number tapped from a shared contact card.
-  const startChatWith = (phone: string) => {
+  const startChatWith = React.useCallback((phone: string) => {
     setNcSession((s) => s || selectedSessionId || sessions[0] || "")
     setNcPhone(phone.replace(/[^0-9]/g, ""))
     setNcText("")
     setNewChatOpen(true)
-  }
+  }, [selectedSessionId, sessions])
 
   const startNewChat = async () => {
     const sessionId = ncSession || sessions[0]
@@ -258,9 +302,9 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
 
   const [forwardMsg, setForwardMsg] = React.useState<InboxMessage | null>(null)
 
-  const reactToMessage = (m: InboxMessage, emoji: string) => {
+  const reactToMessage = React.useCallback((m: InboxMessage, emoji: string) => {
     void sendReply({ kind: "reaction", targetMessageId: m.waMessageId, emoji, targetFromMe: m.fromMe })
-  }
+  }, [sendReply])
 
   const updateNotes = async (notes: string) => {
     if (!selected) return
@@ -346,23 +390,36 @@ export function InboxView({ initialConversations }: { initialConversations: Conv
             selectedId={selectedId}
             onSelect={openConversation}
             search={search}
-            onSearch={setSearch}
+            onSearch={(value) => { initialFilters.current = false; setSearch(value) }}
             statusTab={statusTab}
-            onStatusTab={setStatusTab}
+            onStatusTab={(value) => { initialFilters.current = false; setStatusTab(value) }}
             loading={listLoading}
             sessions={sessions}
             sessionFilter={sessionFilter}
-            onSessionFilter={setSessionFilter}
+            onSessionFilter={(value) => { initialFilters.current = false; setSessionFilter(value) }}
           />
+          {(pageCursors.length > 1 || nextCursor) && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t p-2">
+              <Button variant="ghost" size="sm" disabled={listLoading || pageCursors.length === 1}
+                onClick={() => void refreshList({ cursors: pageCursors.slice(0, -1) })}>Previous</Button>
+              <span className="text-xs text-muted-foreground">Page {pageCursors.length}</span>
+              <Button variant="ghost" size="sm" disabled={listLoading || !nextCursor}
+                onClick={() => void refreshList({ cursors: [...pageCursors, nextCursor] })}>Next</Button>
+            </div>
+          )}
         </div>
 
         {/* thread */}
         <div className={cn("min-w-0 flex-1 flex-col", selected ? "flex" : "hidden md:flex")}>
           {selected ? (
             <ThreadView
+              key={selected.id}
               conversation={selected}
               messages={messages}
-              loading={msgLoading}
+              loading={thread.loading}
+              hasOlder={thread.hasOlder}
+              loadingOlder={thread.loadingOlder}
+              onLoadOlder={() => void thread.loadOlder()}
               onResolveToggle={toggleResolve}
               onReact={reactToMessage}
               onForward={setForwardMsg}
