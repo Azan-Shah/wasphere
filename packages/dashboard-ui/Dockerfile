@@ -1,6 +1,6 @@
 FROM node:20-alpine AS builder
 WORKDIR /repo
-RUN npm install -g pnpm@9 --quiet
+RUN npm install -g pnpm@9.0.0 --quiet
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY packages/wa-server/package.json ./packages/wa-server/

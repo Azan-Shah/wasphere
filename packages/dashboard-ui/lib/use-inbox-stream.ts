@@ -17,6 +17,7 @@ export interface InboxStreamHandlers {
   onPollFallback?: () => void
   /** Connection state changes (for a UI indicator). */
   onConnectionChange?: (connected: boolean) => void
+  onRecovered?: () => void
 }
 
 /**
@@ -30,6 +31,7 @@ export function useInboxStream(handlers: InboxStreamHandlers) {
 
   useEffect(() => {
     let connected = false
+    let interrupted = false
     const es = new EventSource("/api/inbox/stream")
 
     const parse = (e: MessageEvent): StreamEvent | null => {
@@ -43,6 +45,8 @@ export function useInboxStream(handlers: InboxStreamHandlers) {
     es.addEventListener("open", () => {
       connected = true
       ref.current.onConnectionChange?.(true)
+      if (interrupted) ref.current.onRecovered?.()
+      interrupted = false
     })
     es.addEventListener("message.new", (e) => {
       const ev = parse(e as MessageEvent)
@@ -57,6 +61,7 @@ export function useInboxStream(handlers: InboxStreamHandlers) {
       if (ev) ref.current.onMessageStatus?.(ev)
     })
     es.addEventListener("error", () => {
+      interrupted = true
       if (connected) ref.current.onConnectionChange?.(false)
       connected = false
     })

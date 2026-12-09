@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { restartBaileysSession } from "./restart-baileys-session"
 import { toast } from "sonner"
 import { Copy, Check } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -160,24 +161,12 @@ export function SessionsTable({ initialSessions }: SessionsTableProps) {
       return
     }
     try {
-      await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" })
-      const res = await fetch("/api/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: sessionId }),
-      })
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
-        toast.error(body.message ?? "Failed to restart session.")
-        return
-      }
-      const updated: Session = await res.json()
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? { ...s, ...updated } : s))
-      )
+      const saved = sessions.find((item) => item.id === sessionId)
+      const updated = await restartBaileysSession(sessionId, saved)
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, ...updated } : s)))
       setQrSessionId(sessionId)
-    } catch {
-      toast.error("Could not reach the server.")
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not reach the server.")
     }
   }
 

@@ -1,4 +1,5 @@
-import type { proto } from '@whiskeysockets/baileys';
+import type { proto } from '../whatsapp/baileys.adapter';
+import { senderAddress } from '../whatsapp/message-address';
 
 // ─── Output types (allowlist-driven) ──────────────────────────────────────────
 
@@ -7,6 +8,8 @@ export interface SanitizedKey {
   fromMe: boolean | null | undefined;
   id: string | null | undefined;
   participant: string | null | undefined;
+  remoteJidAlt?: string | null;
+  participantAlt?: string | null;
   // LID addressing: when remoteJid/participant is a "@lid" id, the real phone
   // number (PN) form is carried separately. Forwarded so the dashboard can
   // resolve the true number instead of storing the opaque LID.
@@ -94,22 +97,7 @@ export function sanitizeMessage(msg: null | undefined): null;
 export function sanitizeMessage(msg: proto.IWebMessageInfo | null | undefined): SanitizedMessage | null {
   if (msg == null) return null;
 
-  const k = msg.key as (typeof msg.key & {
-    senderPn?: string | null;
-    senderLid?: string | null;
-    participantPn?: string | null;
-    participantLid?: string | null;
-  }) | undefined;
-  const key: SanitizedKey = {
-    remoteJid: msg.key?.remoteJid,
-    fromMe: msg.key?.fromMe,
-    id: msg.key?.id,
-    participant: msg.key?.participant,
-    senderPn: k?.senderPn,
-    senderLid: k?.senderLid,
-    participantPn: k?.participantPn,
-    participantLid: k?.participantLid,
-  };
+  const key = sanitizeKey(msg.key);
 
   const content = buildMessageContent(msg.message);
 
@@ -237,6 +225,23 @@ function buildMessageContent(
 
 // ─── sanitizeMessageUpdate ────────────────────────────────────────────────────
 
+function sanitizeKey(input?: proto.IMessageKey | null): SanitizedKey {
+  const key = input as (proto.IMessageKey & Partial<SanitizedKey>) | null | undefined;
+  const address = senderAddress(key ?? {});
+  return {
+    remoteJid: key?.remoteJid,
+    fromMe: key?.fromMe,
+    id: key?.id,
+    participant: key?.participant,
+    remoteJidAlt: key?.remoteJidAlt,
+    participantAlt: key?.participantAlt,
+    senderPn: address.senderPn ?? undefined,
+    senderLid: address.senderLid ?? undefined,
+    participantPn: address.isGroup ? address.senderPn ?? undefined : key?.participantPn,
+    participantLid: address.isGroup ? address.senderLid ?? undefined : key?.participantLid,
+  };
+}
+
 export interface SanitizedMessageUpdate {
   key: SanitizedKey;
   update: { status?: number | null };
@@ -247,12 +252,7 @@ export function sanitizeMessageUpdate(update: {
   update?: { status?: number | null; [key: string]: unknown };
 }): SanitizedMessageUpdate {
   return {
-    key: {
-      remoteJid: update.key?.remoteJid,
-      fromMe: update.key?.fromMe,
-      id: update.key?.id,
-      participant: update.key?.participant,
-    },
+    key: sanitizeKey(update.key),
     update: {
       status: update.update?.status,
     },
@@ -261,35 +261,28 @@ export function sanitizeMessageUpdate(update: {
 
 // ─── sanitizeReceipt ──────────────────────────────────────────────────────────
 
-export interface SanitizedReceipt {
-  key: SanitizedKey;
-  userReceipt: {
-    readTimestamp?: number | Long | null;
-    receiptTimestamp?: number | Long | null;
-    userJid?: string | null;
-  }[];
+interface UserReceipt {
+  readTimestamp?: number | Long | null;
+  receiptTimestamp?: number | Long | null;
+  playedTimestamp?: number | Long | null;
+  userJid?: string | null;
 }
 
-export function sanitizeReceipt(receipt: {
+export interface SanitizedReceipt {
+  key: SanitizedKey;
+  userReceipt: UserReceipt[];
+}
+
+export function sanitizeReceipt(update: {
   key?: proto.IMessageKey | null;
-  userReceipt?: {
-    readTimestamp?: number | Long | null;
-    receiptTimestamp?: number | Long | null;
-    userJid?: string | null;
-    [key: string]: unknown;
-  }[] | null;
+  receipt?: UserReceipt | null;
+  userReceipt?: UserReceipt[] | null;
 }): SanitizedReceipt {
+  const receipts = update.receipt ? [update.receipt] : update.userReceipt ?? [];
   return {
-    key: {
-      remoteJid: receipt.key?.remoteJid,
-      fromMe: receipt.key?.fromMe,
-      id: receipt.key?.id,
-      participant: receipt.key?.participant,
-    },
-    userReceipt: (receipt.userReceipt ?? []).map((r) => ({
-      readTimestamp: r.readTimestamp,
-      receiptTimestamp: r.receiptTimestamp,
-      userJid: r.userJid,
+    key: sanitizeKey(update.key),
+    userReceipt: receipts.map(({ readTimestamp, receiptTimestamp, playedTimestamp, userJid }) => ({
+      readTimestamp, receiptTimestamp, playedTimestamp, userJid,
     })),
   };
 }

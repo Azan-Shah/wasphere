@@ -107,3 +107,27 @@ test('status filter returns only matching conversations', async () => {
   assert.equal(resolved.items.length, 1);
   assert.equal(resolved.items[0].contact.name, 'Open1');
 });
+
+test('compact media pages keep external links and scope inline attachment retrieval', async () => {
+  const convo = await seedContact('Attachments', '923070000007');
+  const different = await seedContact('Other', '923070000008');
+  const common = { workspaceId: wsId, conversationId: convo.id, direction: 'INBOUND', type: 'image', fromMe: false, waTimestamp: new Date() };
+  const inline = 'data:image/png;base64,QUJD';
+  const img = await prisma.message.create({
+    data: { ...common, waMessageId: 'inline', mediaUrl: inline, payload: { fileName: 'test.png' } },
+  });
+  const external = 'https://example.com/image.png';
+  await prisma.message.create({ data: { ...common, waMessageId: 'external', mediaUrl: external } });
+  const page = await svc.listMessages(userId, wsId, convo.id, { media: 'reference' });
+  const byType = new Map(page.items.map((item) => [item.waMessageId, item]));
+  assert.equal(byType.get('inline').mediaUrl, null);
+  assert.equal(byType.get('inline').hasMedia, true);
+  assert.equal(byType.get('external').mediaUrl, external);
+  assert.equal(byType.get('external').hasMedia, false);
+  const legacy = await svc.listMessages(userId, wsId, convo.id, {});
+  assert.equal(legacy.items.find((item) => item.id === img.id).mediaUrl, inline);
+  assert.deepEqual(await svc.getMessageAttachment(userId, wsId, convo.id, img.id), { dataUri: inline, filename: 'test.png' });
+  await assert.rejects(() => svc.getMessageAttachment(userId, wsId, different.id, img.id), { status: 404 });
+  await assert.rejects(() => svc.getMessageAttachment('00000000-0000-0000-0000-000000000000', wsId, convo.id, img.id),
+    { status: 403 });
+});

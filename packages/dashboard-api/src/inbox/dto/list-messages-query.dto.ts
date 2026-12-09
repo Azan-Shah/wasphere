@@ -1,4 +1,4 @@
-import { IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Max, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -15,4 +15,9 @@ export class ListMessagesQueryDto {
   @Min(1)
   @Max(100)
   limit?: number;
+
+  @ApiPropertyOptional({ enum: ['reference'], description: 'Return attachment presence instead of inline media bytes' })
+  @IsOptional()
+  @IsIn(['reference'])
+  media?: 'reference';
 }

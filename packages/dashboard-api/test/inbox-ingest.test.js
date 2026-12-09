@@ -165,3 +165,41 @@ test('a new inbound message also clears a stale archive flag', async () => {
   const c = await prisma.conversation.findFirst({ where: { workspaceId: wsId, sessionId: 'revsess' } });
   assert.equal(c.sessionDeletedAt, null);
 });
+
+test('v7 alias reuses the phone conversation and an opaque ID without an alias is never a phone', async () => {
+  const pn = '923000000007@s.whatsapp.net';
+  const lid = '89146400@lid';
+  await handle(textMsg('identity-1', pn));
+  await handle(received({
+    messageId: 'identity-2', from: lid, content: { text: 'next' },
+    message: { key: { remoteJid: lid, remoteJidAlt: pn, id: 'identity-2' } },
+  }));
+  assert.equal(await prisma.conversation.count({ where: { workspaceId: wsId } }), 1);
+  await handle(textMsg('identity-3', '89146401@lid'));
+  const opaque = await prisma.contact.findUniqueOrThrow({
+    where: { workspaceId_jid: { workspaceId: wsId, jid: '89146401@lid' } },
+  });
+  assert.equal(opaque.phone, '');
+});
+
+test('a direct receipt advances an outbound row and cannot be downgraded', async () => {
+  const jid = '923000000008@s.whatsapp.net';
+  const messageId = 'status-monotonic';
+  const statusUpdate = (status) => handle({
+    event: 'messages.update', sessionId: 's1', timestamp: 't',
+    data: [{ key: { id: messageId, fromMe: true, remoteJid: jid }, update: { status } }],
+  });
+  await statusUpdate(3);
+  await handle({
+    event: 'message.sent', sessionId: 's1', timestamp: 't',
+    data: { messageId, to: jid, type: 'text', content: { text: 'hello' } },
+  });
+  const where = { workspaceId_waMessageId: { workspaceId: wsId, waMessageId: messageId } };
+  assert.equal((await prisma.message.findUniqueOrThrow({ where })).status, 'DELIVERED');
+  await handle({
+    event: 'message.receipt', sessionId: 's1', timestamp: 't',
+    data: [{ key: { id: messageId, fromMe: true, remoteJid: jid }, userReceipt: [{ readTimestamp: 1700000030 }] }],
+  });
+  await statusUpdate(2);
+  assert.equal((await prisma.message.findUniqueOrThrow({ where })).status, 'READ');
+});

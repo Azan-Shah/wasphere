@@ -1,6 +1,6 @@
 FROM node:20-alpine AS builder
 WORKDIR /repo
-RUN apk add --no-cache python3 make g++ && npm install -g pnpm@9 --quiet
+RUN apk add --no-cache python3 make g++ && npm install -g pnpm@9.0.0 --quiet
 
 # Match the workspace dependency layout.
 RUN echo "node-linker=hoisted" > .npmrc
@@ -19,18 +19,19 @@ COPY packages/dashboard-api/tsconfig.json ./packages/dashboard-api/tsconfig.json
 COPY packages/dashboard-api/prisma ./packages/dashboard-api/prisma
 RUN pnpm --filter @wasphere/dashboard-api build
 
-RUN pnpm deploy --filter @wasphere/dashboard-api --prod /deploy
+# An isolated deploy materializes a portable dependency tree under /deploy.
+RUN pnpm --config.node-linker=isolated deploy --filter @wasphere/dashboard-api --prod /deploy
 
 FROM node:20-alpine
 WORKDIR /app
-RUN apk add --no-cache wget && npm install -g pnpm@9 prisma@6 --quiet
+RUN apk add --no-cache wget && npm install -g pnpm@9.0.0 prisma@6 --quiet
 
 COPY --from=builder /deploy/node_modules ./node_modules
 COPY --from=builder /repo/packages/dashboard-api/dist ./dist
 COPY --from=builder /deploy/package.json ./package.json
 COPY packages/dashboard-api/prisma ./prisma
 COPY packages/dashboard-api/entrypoint.sh ./entrypoint.sh
-RUN chmod +x entrypoint.sh
+RUN chmod +x entrypoint.sh && node -e 'require("@nestjs/core")'
 
 EXPOSE 3000
 ENTRYPOINT ["./entrypoint.sh"]

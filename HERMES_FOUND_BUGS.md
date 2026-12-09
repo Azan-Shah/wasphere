@@ -3,6 +3,7 @@
 **Project:** WaSphere — wa-server package (fork: `Azan-Shah/wasphere`)
 **Found by:** Hermes agent, during the 2026-12-01 ePTW production incident
 **Updated:** 2026-12-09 — Bugs 2–4 resolved in source. Production verification for the ePTW session is pending.
+**Migration follow-up:** the [Baileys 7.2.0 overlay](DEPLOYMENT_BAILEYS_7.2.0.md) supersedes the historical rc14 advice and retains the socket readiness and structured-error fixes.
 **Status of prod when found:** `eptw` WhatsApp session dead — cannot re-pair, no QR ever served, zero messages sendable
 
 ---

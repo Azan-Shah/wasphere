@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { WHATSAPP_ADAPTER, IWhatsAppAdapter, SendResult } from '../whatsapp-adapter.interface';
 import { BaileysProvider } from './baileys.provider';
 import { MetaCloudProvider } from './meta-cloud.provider';
@@ -17,6 +17,11 @@ function metaEnabled(): boolean {
  */
 function isRetryable(err: unknown): boolean {
   if (err instanceof CapabilityError) return false;
+  if (err instanceof HttpException) {
+    const response = err.getResponse();
+    if (typeof response === 'object' &&
+        'deliveryUncertain' in response && response.deliveryUncertain === true) return false;
+  }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   if (/\b4\d\d\b/.test(msg) && !/\b429\b/.test(msg)) return false; // 4xx (except 429) = client error
   return /timeout|timed out|econn|enotfound|socket|network|disconnect|not connected|5\d\d|429|fetch failed|unavailable/.test(msg);

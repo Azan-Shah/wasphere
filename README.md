@@ -389,7 +389,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for setup, branch naming, and PR guidel
 
 **MIT** — free for personal and commercial use. See [LICENSE](./LICENSE).
 
-> The WA Server links [Baileys](https://github.com/WhiskeySockets/Baileys), which depends on `libsignal` (GPLv3). WaSphere isolates all Baileys code in the WA Server binary; the rest of the platform stays MIT-clean.
+> The WA Server uses [Baileys](https://github.com/WhiskeySockets/Baileys) 7.2.0 and its locked MIT-licensed `libsignal` dependency. Third-party packages ship under their respective licenses.
 
 ---
 

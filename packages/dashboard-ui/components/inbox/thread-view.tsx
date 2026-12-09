@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { cn } from "@/lib/utils"
 import { clockTime } from "./relative-time"
+import { messageMediaSource } from "./message-media"
 import type { Conversation, InboxMessage } from "./types"
 
 function contactInitials(name: string): string {
@@ -37,7 +38,7 @@ function ImageView({ src, alt }: { src: string; alt: string }) {
     <>
       <button type="button" onClick={() => setOpen(true)} className="block cursor-zoom-in">
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={src} alt={alt} loading="lazy" className="max-h-64 max-w-full rounded-md object-cover" />
+        <img src={src} alt={alt} loading="lazy" decoding="async" className="max-h-64 max-w-full rounded-md object-cover" />
       </button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent showCloseButton className="max-w-3xl gap-2">
@@ -176,8 +177,7 @@ function MediaBlock({ m, onStartChat }: { m: InboxMessage; onStartChat?: (phone:
     : m.type === "poll" ? { Icon: BarChart3, text: (p.name as string) || "Poll" }
     : { Icon: FileText, text: m.type }
   const pollOptions = m.type === "poll" && Array.isArray(p.options) ? (p.options as string[]) : null
-  // Media carries its data URI in mediaUrl (sent or downloaded).
-  const src = m.mediaUrl ?? null
+  const src = messageMediaSource(m)
   const isImage = (m.type === "image" || m.type === "sticker") && src
   const isVideo = m.type === "video" && src
   const isAudio = m.type === "audio" && src
@@ -191,7 +191,7 @@ function MediaBlock({ m, onStartChat }: { m: InboxMessage; onStartChat?: (phone:
         <VideoView src={src!} />
       ) : isAudio ? (
         // eslint-disable-next-line jsx-a11y/media-has-caption
-        <audio src={src!} controls className="w-56 max-w-full" />
+        <audio src={src!} controls preload="none" className="w-56 max-w-full" />
       ) : isDoc ? (
         <a
           href={src!}

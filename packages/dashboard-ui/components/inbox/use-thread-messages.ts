@@ -3,6 +3,15 @@ import { toast } from "sonner"
 import type { InboxMessage, Paginated } from "./types"
 
 const EMPTY: Paginated<InboxMessage> = { items: [], nextCursor: null }
+const DELIVERY_RANK = { FAILED: -1, PENDING: 0, SENT: 1, DELIVERED: 2, READ: 3 }
+
+function preserveDelivery(items: InboxMessage[], previous: InboxMessage[]) {
+  const previousStatuses = new Map(previous.map((message) => [message.id, message.status]))
+  return items.map((item) => {
+    const status = previousStatuses.get(item.id)
+    return status && DELIVERY_RANK[status] > DELIVERY_RANK[item.status] ? { ...item, status } : item
+  })
+}
 
 function mergeMessages(page: InboxMessage[], previous: InboxMessage[]) {
   const currentIds = new Set(page.map((message) => message.id))
@@ -28,13 +37,15 @@ export function useThreadMessages(conversationId: string | null) {
       const page: Paginated<InboxMessage> = await res.json()
       if (request.signal.aborted || latestId.current !== id) return
       setThread((previous) => {
-        if (previous.id !== id || !previous.hasHistory) return { id, ...page, hasHistory: false }
+        if (previous.id !== id) return { id, ...page, hasHistory: false }
+        const items = preserveDelivery(page.items, previous.items)
+        if (!previous.hasHistory) return { id, ...page, items, hasHistory: false }
         const boundary = page.items.at(-1)
         const older = boundary ? previous.items.filter((message) =>
           message.waTimestamp < boundary.waTimestamp ||
           (message.waTimestamp === boundary.waTimestamp && message.id < boundary.id),
         ) : []
-        return { ...previous, items: mergeMessages(page.items, older) }
+        return { ...previous, items: mergeMessages(items, older) }
       })
     } catch {
       if (request.signal.aborted || latestId.current !== id) return
@@ -88,7 +99,7 @@ export function useThreadMessages(conversationId: string | null) {
     setThread((current) => {
       if (current.id !== latestId.current) return current
       const index = current.items.findIndex((message) => message.waMessageId === waMessageId)
-      if (index < 0 || current.items[index].status === status) return current
+      if (index < 0 || DELIVERY_RANK[current.items[index].status] >= DELIVERY_RANK[status]) return current
       const items = [...current.items]
       items[index] = { ...items[index], status }
       return { ...current, items }

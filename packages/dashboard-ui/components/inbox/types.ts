@@ -33,6 +33,8 @@ export interface InboxMessage {
   type: string
   body: string | null
   mediaUrl: string | null
+  hasMedia?: boolean
+  workspaceId?: string
   payload: Record<string, unknown> | null
   status: DeliveryStatus
   fromMe: boolean

@@ -1,7 +1,7 @@
 "use client"
 
 import * as React from "react"
-import Papa from "papaparse"
+import { useContactsImport } from "./use-contacts-import"
 import { toast } from "sonner"
 import { Search, Pencil, Users as UsersIcon, Plus, Download, Upload, Trash2, Tag as TagIcon, X, Check } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -25,36 +25,6 @@ type Contact = {
 function initials(name: string): string {
   const p = name.trim().split(/\s+/)
   return ((p[0]?.[0] ?? "") + (p.length > 1 ? p[p.length - 1][0] : "")).toUpperCase() || "#"
-}
-
-type ImportRow = { phone: string; name?: string; tags?: string[]; notes?: string }
-
-const PHONE_RE = /phone|mobile|number|whatsapp|tel|cell/i
-const NAME_RE = /saved.?name|full.?name|display.?name|contact.?name|first.?name|^name$/i
-const TAGS_RE = /tags|labels|groups?/i
-const NOTES_RE = /notes?|description|remarks?/i
-
-const digitsOf = (v: unknown): string => String(v ?? "").replace(/[^0-9]/g, "")
-const splitTags = (v: unknown): string[] =>
-  String(v ?? "").split(/[;,]/).map((t) => t.trim()).filter(Boolean).slice(0, 20)
-
-/** Find which CSV columns hold phone/name/tags/notes — by header name, with a
- *  value-sampling fallback for the phone column when headers are unhelpful. */
-function pickColumns(fields: string[], rows: Record<string, unknown>[]) {
-  const byName = (re: RegExp) => fields.find((f) => re.test(f))
-  let phone = byName(PHONE_RE)
-  if (!phone) {
-    let best: string | undefined
-    let bestScore = 0
-    for (const f of fields) {
-      const sample = rows.slice(0, 20).map((r) => r[f]).filter((x) => x != null && x !== "")
-      if (!sample.length) continue
-      const score = sample.filter((x) => digitsOf(x).length >= 6).length / sample.length
-      if (score > bestScore) { bestScore = score; best = f }
-    }
-    if (bestScore >= 0.5) phone = best
-  }
-  return { phone, name: byName(NAME_RE), tags: byName(TAGS_RE), notes: byName(NOTES_RE) }
 }
 
 /** Small chips + free-text input for editing a tag list. */
@@ -110,10 +80,7 @@ export default function ContactsPage() {
   // Bulk tag dialog
   const [bulkTag, setBulkTag] = React.useState<{ mode: "addTag" | "removeTag"; tag: string } | null>(null)
 
-  // Import
   const fileInputRef = React.useRef<HTMLInputElement>(null)
-  const [importPreview, setImportPreview] = React.useState<{ fileName: string; rows: ImportRow[]; invalid: number } | null>(null)
-  const [importing, setImporting] = React.useState(false)
 
   const load = React.useCallback(async (q: string, tag: string | null, cursors: (string | null)[]) => {
     requestRef.current?.abort()
@@ -252,65 +219,7 @@ export default function ContactsPage() {
     toast.success(`Exported ${data.count ?? 0} contact${(data.count ?? 0) === 1 ? "" : "s"}`)
   }
 
-  // ── Import ─────────────────────────────────────────────────────────────
-  const onFile = (file: File) => {
-    // Guard the browser: a huge CSV parsed in-page would freeze/OOM the tab.
-    if (file.size > 15 * 1024 * 1024) {
-      toast.error("That file is too large (max 15 MB). Split it into smaller files.")
-      return
-    }
-    const MAX_ROWS = 50000
-    Papa.parse<Record<string, unknown>>(file, {
-      header: true,
-      skipEmptyLines: true,
-      worker: true,
-      complete: (res) => {
-        const fields = res.meta.fields ?? []
-        let data = (res.data ?? []) as Record<string, unknown>[]
-        let truncated = false
-        if (data.length > MAX_ROWS) { data = data.slice(0, MAX_ROWS); truncated = true }
-        const cols = pickColumns(fields, data)
-        if (!cols.phone) { toast.error("Couldn't find a phone-number column in that CSV."); return }
-        const rows: ImportRow[] = []
-        let invalid = 0
-        for (const r of data) {
-          const phone = digitsOf(r[cols.phone])
-          if (phone.length < 6) { invalid++; continue }
-          rows.push({
-            phone,
-            name: cols.name ? String(r[cols.name] ?? "").trim().slice(0, 100) || undefined : undefined,
-            tags: cols.tags ? splitTags(r[cols.tags]) : undefined,
-            notes: cols.notes ? String(r[cols.notes] ?? "").trim().slice(0, 2000) || undefined : undefined,
-          })
-        }
-        if (!rows.length) { toast.error("No valid contacts found in that file."); return }
-        if (truncated) toast.message(`Large file — only the first ${MAX_ROWS.toLocaleString()} rows were loaded.`)
-        setImportPreview({ fileName: file.name, rows, invalid })
-      },
-      error: () => toast.error("Could not read that file."),
-    })
-  }
-
-  const runImport = async () => {
-    if (!importPreview) return
-    setImporting(true)
-    const CHUNK = 500
-    let imported = 0, skipped = 0, invalid = importPreview.invalid
-    try {
-      for (let i = 0; i < importPreview.rows.length; i += CHUNK) {
-        const res = await fetch(`/api/contacts/import`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ contacts: importPreview.rows.slice(i, i + CHUNK) }),
-        })
-        const data = await res.json()
-        if (!res.ok) { toast.error(data?.message ?? "Import failed"); return }
-        imported += data.imported ?? 0; skipped += data.skipped ?? 0; invalid += data.invalid ?? 0
-      }
-      toast.success(`Imported ${imported} · ${skipped} already existed · ${invalid} invalid`)
-      setImportPreview(null); refresh()
-    } catch { toast.error("Could not reach the server.") }
-    finally { setImporting(false) }
-  }
+  const { importPreview, closeImport, importing, onFile, runImport } = useContactsImport(refresh)
 
   const selCount = selected.size
 
@@ -483,13 +392,16 @@ export default function ContactsPage() {
       </Dialog>
 
       {/* Import preview dialog */}
-      <Dialog open={!!importPreview} onOpenChange={(o) => !o && setImportPreview(null)}>
+      <Dialog open={!!importPreview} onOpenChange={(o) => !o && closeImport()}>
         <DialogContent showCloseButton className="sm:max-w-md">
           <DialogHeader><DialogTitle>Import contacts</DialogTitle></DialogHeader>
           <div className="flex flex-col gap-3 text-sm">
             <p className="text-muted-foreground">From <span className="font-medium text-foreground">{importPreview?.fileName}</span></p>
             <div className="rounded-lg border bg-muted/30 p-3">
               <p><strong>{importPreview?.rows.length ?? 0}</strong> contact{(importPreview?.rows.length ?? 0) === 1 ? "" : "s"} ready to import.</p>
+              {!!importPreview?.offset && <p className="mt-0.5 text-xs text-muted-foreground">
+                {importPreview.offset} processed · {importPreview.imported} imported · {importPreview.skipped} already existed
+              </p>}
               {!!importPreview?.invalid && <p className="mt-0.5 text-xs text-muted-foreground">{importPreview.invalid} row{importPreview.invalid === 1 ? "" : "s"} skipped — no valid phone number.</p>}
               <p className="mt-0.5 text-xs text-muted-foreground">Numbers already in your book are skipped automatically.</p>
             </div>
@@ -507,7 +419,9 @@ export default function ContactsPage() {
           </div>
           <DialogFooter>
             <Button onClick={() => void runImport()} disabled={importing}>
-              {importing ? "Importing…" : `Import ${importPreview?.rows.length ?? 0}`}
+              {importing ? "Importing…" : importPreview?.offset
+                ? `Resume (${importPreview.rows.length - importPreview.offset} left)`
+                : `Import ${importPreview?.rows.length ?? 0}`}
             </Button>
           </DialogFooter>
         </DialogContent>

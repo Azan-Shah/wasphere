@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { MessageDeliveryStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { WebhookEventDto } from '../internal/dto/webhook-event.dto';
 import { InboxEventsService } from './inbox-events.service';
@@ -48,7 +48,21 @@ function previewFor(type: string, body: string | null): string {
  * the existing `POST /internal/webhook-event/:workspaceId` path alongside the
  * webhook fan-out (it does not replace it). Idempotent on (workspace, waMessageId).
  */
-const STATUS_RANK: Record<string, number> = { SENT: 1, DELIVERED: 2, READ: 3 };
+type DeliveryStatus = 'SENT' | 'DELIVERED' | 'READ';
+const STATUS_RANK: Record<DeliveryStatus, number> = { SENT: 1, DELIVERED: 2, READ: 3 };
+const PREVIOUS_STATUS: Record<DeliveryStatus, MessageDeliveryStatus[]> = {
+  SENT: ['PENDING'],
+  DELIVERED: ['PENDING', 'SENT'],
+  READ: ['PENDING', 'SENT', 'DELIVERED'],
+};
+
+function canonicalJid(jid: string): string {
+  return jid.replace(/:\d+(?=@)/, '').replace(/@c\.us$/, '@s.whatsapp.net');
+}
+
+function jidPhone(jid: string): string {
+  return /^(\d+)@s\.whatsapp\.net$/.exec(jid)?.[1] ?? '';
+}
 
 @Injectable()
 export class InboxIngestService {
@@ -58,23 +72,24 @@ export class InboxIngestService {
   // message.sent mirror and messages.update are independent fire-and-forget
   // POSTs with no ordering guarantee). Buffer the highest unmatched status per
   // message here, then apply it when the row is created. Short-lived (pruned).
-  private readonly pendingStatus = new Map<string, { status: string; ts: number }>();
+  private readonly pendingStatus = new Map<string, { status: DeliveryStatus; ts: number }>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: InboxEventsService,
   ) {}
 
-  private rememberPendingStatus(workspaceId: string, waMessageId: string, status: string): void {
+  private rememberPendingStatus(workspaceId: string, waMessageId: string, status: DeliveryStatus): void {
     const key = `${workspaceId}:${waMessageId}`;
     const prev = this.pendingStatus.get(key);
-    if (!prev || (STATUS_RANK[status] ?? 0) > (STATUS_RANK[prev.status] ?? 0)) {
+    if (!prev || Date.now() - prev.ts > 5 * 60_000 || STATUS_RANK[status] > STATUS_RANK[prev.status]) {
       this.pendingStatus.set(key, { status, ts: Date.now() });
     }
     // Prune entries older than 5 min so the map can't grow unbounded.
     if (this.pendingStatus.size > 1000) {
       const cutoff = Date.now() - 5 * 60_000;
       for (const [k, v] of this.pendingStatus) if (v.ts < cutoff) this.pendingStatus.delete(k);
+      if (this.pendingStatus.size > 1_000) this.pendingStatus.delete(this.pendingStatus.keys().next().value!);
     }
   }
 
@@ -84,12 +99,8 @@ export class InboxIngestService {
     const pending = this.pendingStatus.get(key);
     if (!pending) return;
     this.pendingStatus.delete(key);
-    const res = await this.prisma.message.updateMany({
-      where: { workspaceId, waMessageId },
-      data: { status: pending.status as 'SENT' | 'DELIVERED' | 'READ' },
-    });
-    if (res.count > 0) {
-      this.events.emit({ type: 'message.status', workspaceId, payload: { waMessageId, status: pending.status } });
+    if (Date.now() - pending.ts <= 5 * 60_000) {
+      await this.promoteStatus(workspaceId, waMessageId, pending.status);
     }
   }
 
@@ -109,6 +120,7 @@ export class InboxIngestService {
       case 'message.sent':
         return this.ingestOutbound(workspaceId, dto);
       case 'messages.update':
+      case 'message.receipt':
         return this.applyStatusUpdates(workspaceId, dto);
       case 'session.deleted':
       case 'session.logged_out':
@@ -138,17 +150,16 @@ export class InboxIngestService {
       return;
     }
 
-    // LID addressing: WhatsApp now sends an opaque "<id>@lid" as the chat id.
-    // The real phone-number JID arrives as senderJid/senderPn — prefer it so we
-    // store/display the true number and reply to a deliverable address.
-    const senderPn: string | undefined = data.senderPn ?? m?.key?.senderPn ?? undefined;
-    const isLid = rawJid.endsWith('@lid');
-    const jid: string = data.senderJid ?? (isLid && senderPn ? senderPn : rawJid);
+    // The alternate address can be either LID or PN, depending on session mode.
+    // Keep opaque LIDs as reply targets only when a real phone JID is unavailable.
+    const candidates = [data.senderPn, m?.key?.senderPn, rawJid, m?.key?.remoteJidAlt, data.senderJid];
+    const jid = candidates.filter((value): value is string => typeof value === 'string')
+      .map(canonicalJid).find((value) => jidPhone(value)) ?? canonicalJid(rawJid);
 
     const fromMe = Boolean(m?.key?.fromMe);
     const pushName: string | null = (m?.pushName as string) ?? null;
     const avatarUrl: string | null = (data.avatarUrl as string) ?? null;
-    const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
+    const phone = jidPhone(jid);
     const waTimestamp = new Date(toUnixSeconds(data.timestamp ?? m?.messageTimestamp) * 1000);
     const type = mapType(data.type);
     const body: string | null =
@@ -248,11 +259,11 @@ export class InboxIngestService {
     const waMessageId: string | undefined = data.messageId;
     if (!to || !waMessageId) return;
 
-    const jid = String(to).includes('@') ? String(to) : `${String(to).replace(/[^0-9]/g, '')}@s.whatsapp.net`;
+    const jid = String(to).includes('@') ? canonicalJid(String(to)) : `${String(to).replace(/[^0-9]/g, '')}@s.whatsapp.net`;
     // Skip groups/broadcast — 1:1 inbox only (mirror of the inbound guard).
     if (jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return;
 
-    const phone = jid.split('@')[0].replace(/[^0-9]/g, '');
+    const phone = jidPhone(jid);
     const type = mapType(data.type);
     const content: Record<string, unknown> = { ...(data.content ?? {}) };
     const mediaUrl: string | null = (content.dataUri as string) ?? null;
@@ -305,29 +316,53 @@ export class InboxIngestService {
   }
 
   // Delivery-status updates (sent -> delivered -> read) keyed by waMessageId.
+  private async promoteStatus(workspaceId: string, waMessageId: string, status: DeliveryStatus) {
+    const result = await this.prisma.message.updateMany({
+      where: { workspaceId, waMessageId, direction: 'OUTBOUND', status: { in: PREVIOUS_STATUS[status] } },
+      data: { status },
+    });
+    if (result.count > 0) {
+      this.events.emit({ type: 'message.status', workspaceId, payload: { waMessageId, status } });
+    }
+    return result.count > 0;
+  }
+
   private async applyStatusUpdates(workspaceId: string, dto: WebhookEventDto): Promise<void> {
     const raw = dto.data as unknown;
     const updates = Array.isArray(raw) ? raw : [raw];
-    for (const u of updates as Array<Record<string, any>>) {
-      const waMessageId: string | undefined = u?.key?.id ?? u?.messageId;
-      const statusNum = u?.update?.status ?? u?.status;
-      const status = mapDeliveryStatus(statusNum);
-      if (!waMessageId || !status) {
-        this.logger.debug(`[Inbox] status update skipped — id=${waMessageId ?? 'n/a'} raw=${JSON.stringify(statusNum)}`);
-        continue;
-      }
-      const res = await this.prisma.message.updateMany({
-        where: { workspaceId, waMessageId },
-        data: { status },
-      });
-      if (res.count > 0) {
-        this.logger.debug(`[Inbox] status ${status} applied to ${waMessageId} (${res.count} row)`);
-        this.events.emit({ type: 'message.status', workspaceId, payload: { waMessageId, status } });
+    const statuses = new Map<string, DeliveryStatus>();
+    for (const update of updates) {
+      const waMessageId = update?.key?.id ?? update?.messageId;
+      if (typeof waMessageId !== 'string' || !waMessageId || update?.key?.fromMe === false) continue;
+      let status: DeliveryStatus | undefined;
+      if (dto.event === 'message.receipt') {
+        const jid = update.key?.remoteJid;
+        if (update.key?.fromMe !== true || typeof jid !== 'string' ||
+            /@(?:g\.us|broadcast|newsletter)$/.test(jid)) continue;
+        const receipts: { readTimestamp?: unknown; playedTimestamp?: unknown; receiptTimestamp?: unknown }[] =
+          Array.isArray(update.userReceipt) ? update.userReceipt : [];
+        if (receipts.some((receipt) => receipt?.readTimestamp || receipt?.playedTimestamp)) status = 'READ';
+        else if (receipts.some((receipt) => receipt?.receiptTimestamp)) status = 'DELIVERED';
       } else {
-        // The message row may not exist yet (status raced ahead of the
-        // message.sent mirror). Buffer it; ingestOutbound applies it on insert.
+        status = mapDeliveryStatus(update?.update?.status ?? update?.status);
+      }
+      const previous = statuses.get(waMessageId);
+      if (status && (!previous || STATUS_RANK[status] > STATUS_RANK[previous])) statuses.set(waMessageId, status);
+    }
+    for (const [waMessageId, status] of statuses) {
+      if (await this.promoteStatus(workspaceId, waMessageId, status)) continue;
+      const message = await this.prisma.message.findUnique({
+        where: { workspaceId_waMessageId: { workspaceId, waMessageId } },
+        select: { direction: true, status: true },
+      });
+      if (!message) {
         this.rememberPendingStatus(workspaceId, waMessageId, status);
-        this.logger.debug(`[Inbox] status ${status} buffered for ${waMessageId} (row not yet present)`);
+        // A send may insert the row after the lookup but before buffering.
+        if (await this.promoteStatus(workspaceId, waMessageId, status)) {
+          await this.applyPendingStatus(workspaceId, waMessageId);
+        }
+      } else if (message.direction === 'OUTBOUND' && PREVIOUS_STATUS[status].includes(message.status)) {
+        await this.promoteStatus(workspaceId, waMessageId, status);
       }
     }
   }

@@ -108,7 +108,7 @@ Keep the subject line under 72 characters. Use the body to explain *why*, not *w
 
 ## Architecture Rules
 
-- **Baileys isolation** — all Baileys code must stay in `packages/wa-server/src/whatsapp/baileys.adapter.ts`. No other file may import `@whiskeysockets/baileys` directly.
+- **Baileys isolation** — Only `packages/wa-server/src/whatsapp/baileys.adapter.ts` imports `@whiskeysockets/baileys` directly. Keep runtime-specific socket calls there. Local WA Server modules can handle message normalization, serialization and send pacing.
 - **NestJS structure** — follow the existing module / controller / service pattern.
 - **File size** — keep files under 500 lines.
 - **No mock WhatsApp tests** — tests that verify WhatsApp behaviour must run against a real PostgreSQL database and a real test WhatsApp number.

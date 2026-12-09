@@ -8,7 +8,7 @@ WaSphere 1.3.0 is a pnpm workspace with three independently built TypeScript app
 | --- | --- | --- |
 | Dashboard UI | Next.js 16.2.6 App Router, React 19.2.4, Tailwind CSS 4 | Server-rendered pages, interactive dashboard, same-origin browser API handlers |
 | Dashboard API | NestJS 10 on Express, Prisma 6, PostgreSQL | Identity, workspaces, API keys, contacts, inbox, audit, streaming and proxying |
-| WA Server | NestJS 10 on Express, Baileys 6.7.24 and optional Meta Cloud API | WhatsApp sessions, provider operations, inbound events and outbound messages |
+| WA Server | NestJS 10 on Express, Baileys 7.2.0 and optional Meta Cloud API | WhatsApp sessions, provider operations, inbound events and outbound messages |
 
 `docker-compose.yml` builds these applications and runs PostgreSQL 16. Host-port defaults are 3004 (UI), 3000 (Dashboard API) and 3001 (WA Server). UI server-side requests use `DASHBOARD_API_URL`. Dashboard API uses `DATABASE_URL` and the registered WA Server URL. WA Server routes use the `/api` prefix. Dashboard API business routes use their controller paths directly.
 
@@ -87,9 +87,9 @@ Paths in the responsibility table are relative to `packages/` unless shown in th
 - Dashboard API controllers validate DTOs through NestJS. Authorization uses JWT or workspace API keys where `CombinedAuthGuard` is applied. The proxy checks API-key permissions and an optional session scope, gets the workspace's credentials and injects `X-Api-Token` for WA Server. Inbox send and start-conversation services also call WA Server directly.
 - WA Server posts audit and workspace callback events to `POST /internal/audit` and `POST /internal/webhook-event/:workspaceId` on Dashboard API with `X-Internal-Secret`. Callback events feed `InboxIngestService` and signed webhook fan-out. Inbox ingestion publishes local events consumed by the workspace SSE stream. Meta events enter WA Server at `GET/POST /api/meta/webhook/:sessionId`.
 - The WA proxy has independent `WA_PROXY_CONNECT_TIMEOUT_MS` (10000), `WA_PROXY_RESPONSE_TIMEOUT_MS` (60000) and `WA_PROXY_READ_TIMEOUT_MS` (30000) limits. `DASHBOARD_SEND_TIMEOUT_MS` is the Next.js JSON client's idle limit for sends (105000). Body timeout after response headers closes the partial response.
-- Baileys uses a macOS browser preset, bounded protocol-version lookup with bundled fallback, and terminal `failed` status on WA close code 405. The adapter requires a WhatsApp IQ ping acknowledgement before publishing `connected`. It repeats the probe 20 seconds after each successful check with an 8-second reply timeout. A failed check closes the current socket and follows the existing bounded reconnect flow. Session status is `disconnected` during backoff, `connecting` on a new attempt, and `failed` when retries are exhausted.
+- Baileys uses a macOS browser preset, bounded protocol-version lookup with bundled fallback, and terminal `failed` status when WA rejects pairing (405) or replaces the linked connection (440). The adapter requires a WhatsApp IQ ping acknowledgement before publishing `connected`. It repeats the probe 20 seconds after each successful check with an 8-second reply timeout. A failed check closes the current socket and follows the existing bounded reconnect flow. Session status is `disconnected` during backoff, `connecting` on a new attempt, and `failed` when retries are exhausted.
 - `GET /api/sessions` and `GET /api/sessions/:id` expose Baileys `status`, `retryCount`, `lastError`, `lastDisconnectReason` and `lastDisconnectCode` as available, plus ISO timestamps `lastDisconnectAt` and `lastSocketAckAt` once observed. The last disconnect reason, code and time remain visible after recovery. The active error and retry count reset when the new socket is verified.
-- Baileys messaging operations return HTTP 503 with `SESSION_NOT_CONNECTED` when their socket is unavailable. If a request times out and a fresh probe confirms the socket is responding, HTTP 503 carries `WA_REQUEST_TIMEOUT`. The Dashboard API proxy forwards the WA Server response status and body.
+- Baileys messaging operations return HTTP 503 with `SESSION_NOT_CONNECTED` when their socket is unavailable. If a request times out and a fresh probe confirms the socket is responding, HTTP 503 carries `WA_REQUEST_TIMEOUT`. The Dashboard API proxy forwards the WA Server response status and body. In-flight failures with ambiguous acceptance carry `deliveryUncertain` and do not trigger provider fallback.
 
 ### Browser routes to backend routes
 
@@ -119,9 +119,11 @@ Paths in the responsibility table are relative to `packages/` unless shown in th
 | `GET /api/version` | Next.js handler reads the installed version and checks GitHub's latest release. |
 | `GET /docs/admin/…`, `GET /docs/wa-server/…` | Next.js proxies each service's API reference and associated paths. The default upstream path is `/api/reference`. |
 
+For the browser Inbox, the message list requests `media=reference`. Inline attachment bytes come from the authenticated single-message `GET W/conversations/:id/messages/:messageId/attachment` route, with matching same-origin routing and byte-range support. Requests that omit `media` retain the existing message response. The signed workspace callback still fans out the public `message.receipt` event with a `userReceipt` array, including read, delivery and played timestamps as available.
+
 The root layout imports `globals.css`, `next/font/google` (Outfit), theme providers, tooltips and the toaster. The dashboard layout adds its dashboard shell. Next.js generates the HTML and its bundles. `public/` maps to root-relative static URLs, including `/screenshots/…`. The README preview lives in root `assets/`.
 
-## 4. Database Schema (SQLite)
+## 4. Database Schema (PostgreSQL)
 
 The repository ships PostgreSQL. This table records the physical SQL names from `schema.prisma` and `prisma/migrations/`. All primary keys are UUID `id` columns. `?` marks a nullable column. Unique constraints are listed alongside secondary indexes. DESC marks descending index keys.
 

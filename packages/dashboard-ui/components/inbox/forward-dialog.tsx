@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Input } from "@/components/ui/input"
+import { messageMediaSource } from "./message-media"
 import type { Conversation, InboxMessage, OutboundReply } from "./types"
 
 function initials(name: string): string {
@@ -16,8 +17,10 @@ function initials(name: string): string {
 // types whose content we don't hold (e.g. inbound documents — no bytes).
 function messageToReply(m: InboxMessage): OutboundReply | null {
   if (m.type === "text") return m.body ? { kind: "text", text: m.body } : null
-  if ((m.type === "image" || m.type === "sticker") && m.mediaUrl)
-    return { kind: "image", media: m.mediaUrl, caption: m.body ?? undefined }
+  if (m.type === "image" || m.type === "sticker") {
+    const media = messageMediaSource(m)
+    if (media) return { kind: "image", media, caption: m.body ?? undefined }
+  }
   if (m.type === "poll") {
     const p = (m.payload ?? {}) as Record<string, unknown>
     const name = (p.name as string) || m.body || ""
@@ -54,16 +57,30 @@ export function ForwardDialog({
     if (!reply) return
     setSending(target.id)
     try {
+      let outbound = reply
+      if (reply.kind === "image" && reply.media.startsWith("/api/inbox/")) {
+        const attachment = await fetch(reply.media)
+        if (!attachment.ok) throw new Error("Could not load the attachment.")
+        const blob = await attachment.blob()
+        const media = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(String(reader.result))
+          reader.onerror = () => reject(reader.error)
+          reader.readAsDataURL(blob)
+        })
+        outbound = { ...reply, media }
+      }
       const res = await fetch(`/api/inbox/conversations/${target.id}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reply),
+        body: JSON.stringify(outbound),
       })
       if (res.ok) {
         toast.success(`Forwarded to ${target.contact.name}`)
         onClose()
       } else {
-        toast.error(res.status === 503 ? "That session is offline." : "Couldn't forward.")
+        const failure = await res.json().catch(() => null)
+        toast.error(typeof failure?.message === "string" ? failure.message : "Couldn't forward.")
       }
     } catch {
       toast.error("Couldn't forward.")

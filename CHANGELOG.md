@@ -8,6 +8,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Baileys 7.2.0 production overlay
+
+- Upgrade the WA Server to Baileys 7.2.0 and retain acknowledgement-based session readiness and reconnect diagnostics.
+- Normalize phone and LID addresses, delivery receipts, poll votes, and interactive replies at the provider boundary.
+- Preserve saved Baileys session settings when re-pairing and prevent provider fallback after ambiguous sends.
+- Load Inbox attachments on demand and resume interrupted CSV imports from the last confirmed chunk.
+- See the [production overlay procedure](DEPLOYMENT_BAILEYS_7.2.0.md) for preflight, ePTW verification, and rollback.
+
 ### v1.3 polish — email, bulk import & docs
 
 #### Added

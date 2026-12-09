@@ -15,6 +15,23 @@ jobs:
   build:
     name: Build & typecheck
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wasphere
+          POSTGRES_PASSWORD: wasphere_ci
+          POSTGRES_DB: wasphere_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wasphere"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://wasphere:wasphere_ci@localhost:5432/wasphere_test
+      TEST_DATABASE_URL: postgresql://wasphere:wasphere_ci@localhost:5432/wasphere_test
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,3 +52,12 @@ jobs:
 
       - name: Build all packages (wa-server · dashboard-api · dashboard-ui)
         run: pnpm build
+
+
+      - name: Deploy test database migrations
+        run: pnpm --filter @wasphere/dashboard-api db:migrate:deploy
+
+      - name: Test gateway and Dashboard API
+        run: |
+          pnpm --filter @wasphere/wa-server test
+          pnpm --filter @wasphere/dashboard-api test

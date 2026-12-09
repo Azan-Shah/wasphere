@@ -119,7 +119,7 @@ export class SessionsController {
   @ApiResponse({ status: 422, description: 'Session with this ID already exists.' })
   create(@Body() body: CreateSessionDto) {
     const {
-      id, proxy, random_delay_min_ms, random_delay_max_ms, auto_read_on_receive, receive_enabled,
+      id, proxy, random_delay_min_ms, random_delay_max_ms, auto_read_on_receive, receive_enabled, max_messages_per_minute,
       provider, fallbackProvider,
       metaPhoneNumberId, metaAccessToken, metaWabaId, metaVerifyToken, metaAppSecret,
     } = body;
@@ -128,6 +128,7 @@ export class SessionsController {
     if (random_delay_max_ms !== undefined) config['random_delay_max_ms'] = random_delay_max_ms;
     if (auto_read_on_receive !== undefined) config['auto_read_on_receive'] = auto_read_on_receive;
     if (receive_enabled !== undefined) config['receive_enabled'] = receive_enabled;
+    if (max_messages_per_minute !== undefined) config['max_messages_per_minute'] = max_messages_per_minute;
     if (provider !== undefined) config['provider'] = provider;
     if (fallbackProvider !== undefined) config['fallbackProvider'] = fallbackProvider;
     const metaCreds = provider === 'meta' && metaPhoneNumberId && metaAccessToken

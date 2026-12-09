@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
+import { restartBaileysSession } from "./restart-baileys-session"
 
 interface Session {
   id: string
@@ -134,21 +135,7 @@ export function QrDialog({
     setSession(null)
 
     try {
-      // Step 1: delete the expired/failed session.
-      await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" })
-
-      // Step 2: recreate the session with the same ID.
-      const createRes = await fetch("/api/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: sessionId }),
-      })
-
-      if (!createRes.ok) {
-        const body = await createRes.json().catch(() => ({}))
-        setError(body.message ?? "Failed to restart session.")
-        return
-      }
+      await restartBaileysSession(sessionId, session)
 
       // Restart the polling loop. Clear any existing poller first so rapid
       // retries can't orphan a second interval (duplicate polling).
@@ -157,8 +144,8 @@ export function QrDialog({
       failCountRef.current = 0
       poll()
       intervalRef.current = setInterval(poll, 4000)
-    } catch {
-      setError("Could not reach the server.")
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not reach the server.")
     } finally {
       setRetrying(false)
     }

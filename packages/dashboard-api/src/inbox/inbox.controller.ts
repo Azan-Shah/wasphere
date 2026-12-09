@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -9,6 +10,7 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -18,8 +20,10 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { Request } from 'express';
+import { Request, Response } from 'express';
 import { CombinedAuthGuard } from '../auth/combined-auth.guard';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { inboxAttachment } from './inbox-attachment';
 import { InboxService } from './inbox.service';
 import { ListConversationsQueryDto } from './dto/list-conversations-query.dto';
 import { ListMessagesQueryDto } from './dto/list-messages-query.dto';
@@ -84,6 +88,23 @@ export class InboxController {
     @Query() query: ListMessagesQueryDto,
   ) {
     return this.inbox.listMessages(req.user.userId, workspaceId, conversationId, query);
+  }
+
+  @Get(':conversationId/messages/:messageId/attachment')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Read a message attachment in the current workspace' })
+  async attachment(
+    @Req() req: AuthenticatedRequest,
+    @Res({ passthrough: true }) res: Response,
+    @Param('workspaceId') workspaceId: string,
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+    @Headers('range') range?: string,
+  ) {
+    const { dataUri, filename } = await this.inbox.getMessageAttachment(
+      req.user.userId, workspaceId, conversationId, messageId,
+    );
+    return inboxAttachment(res, dataUri, filename, range);
   }
 
   @Patch(':conversationId')

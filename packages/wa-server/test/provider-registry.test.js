@@ -100,3 +100,18 @@ test('fallbackFor / get helpers', () => {
   assert.equal(reg.fallbackFor('s'), meta);
   reset();
 });
+
+test('ambiguous acceptance never starts the backup provider', async (t) => {
+  const { ServiceUnavailableException } = require('@nestjs/common');
+  const { reg } = makeReg({ fallbackProvider: 'meta' });
+  t.after(reset);
+  const calls = [];
+  const error = new ServiceUnavailableException({
+    error: 'WA_REQUEST_TIMEOUT', message: 'The WhatsApp request timed out.', deliveryUncertain: true,
+  });
+  await assert.rejects(() => reg.withFailover('s', (provider) => {
+    calls.push(provider.id);
+    throw error;
+  }), (failure) => failure === error);
+  assert.deepEqual(calls, ['baileys']);
+});

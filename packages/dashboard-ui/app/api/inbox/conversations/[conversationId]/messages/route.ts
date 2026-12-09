@@ -10,7 +10,9 @@ export async function GET(req: Request, { params }: Params) {
   const { workspaceId, wsError } = await resolveWorkspaceId(token)
   if (!workspaceId) return wsError!
   const { conversationId } = await params
-  const qs = new URL(req.url).searchParams.toString()
+  const query = new URL(req.url).searchParams
+  query.set("media", "reference")
+  const qs = query.toString()
   const { data, status } = await serverGet(
     `/workspaces/${workspaceId}/conversations/${conversationId}/messages${qs ? `?${qs}` : ""}`,
     token,

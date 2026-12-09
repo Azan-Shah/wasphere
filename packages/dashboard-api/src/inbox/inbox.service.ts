@@ -3,7 +3,6 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
-  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -15,6 +14,7 @@ import { ListConversationsQueryDto } from './dto/list-conversations-query.dto';
 import { ListMessagesQueryDto } from './dto/list-messages-query.dto';
 import { PatchConversationDto } from './dto/patch-conversation.dto';
 import { SendReplyDto } from './dto/send-reply.dto';
+import { sendThroughWaServer } from './inbox-send';
 
 // List/preview labels for outbound non-text replies (no body text to show).
 const OUTBOUND_PREVIEW: Record<string, string> = {
@@ -25,8 +25,6 @@ const OUTBOUND_PREVIEW: Record<string, string> = {
 
 @Injectable()
 export class InboxService {
-  private readonly logger = new Logger(InboxService.name);
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly workspaces: WorkspacesService,
@@ -116,9 +114,11 @@ export class InboxService {
     });
     if (!conversation) throw new NotFoundException('Conversation not found');
     const take = q.limit ?? 50;
+    const compact = q.media === 'reference';
 
     const rows = await this.prisma.message.findMany({
-      where: { conversationId },
+      where: { conversationId, workspaceId },
+      ...(compact ? { omit: { mediaUrl: true } } : {}),
       orderBy: [{ waTimestamp: 'desc' }, { id: 'desc' }],
       take: take + 1,
       ...(q.cursor ? { cursor: { id: q.cursor }, skip: 1 } : {}),
@@ -126,10 +126,39 @@ export class InboxService {
 
     const hasMore = rows.length > take;
     const items = hasMore ? rows.slice(0, take) : rows;
+    const nextCursor = hasMore ? items[items.length - 1].id : null;
+    if (!compact || !items.length) return { items, nextCursor };
+
+    // External links remain links. Inline bytes are excluded from the compact page.
+    const attachments = await this.prisma.$queryRaw<{ id: string; hasMedia: boolean; externalUrl: string | null }[]>(
+      Prisma.sql`
+        SELECT id, media_url LIKE 'data:%' AS "hasMedia",
+          CASE WHEN media_url LIKE 'https://%' OR media_url LIKE 'http://%' THEN media_url END AS "externalUrl"
+        FROM messages
+        WHERE workspace_id = ${workspaceId}::uuid AND conversation_id = ${conversationId}::uuid
+          AND id IN (${Prisma.join(items.map(({ id }) => Prisma.sql`${id}::uuid`))})
+          AND media_url IS NOT NULL
+      `,
+    );
+    const byId = new Map(attachments.map((attachment) => [attachment.id, attachment]));
     return {
-      items,
-      nextCursor: hasMore ? items[items.length - 1].id : null,
+      items: items.map((item) => ({
+        ...item,
+        mediaUrl: byId.get(item.id)?.externalUrl ?? null,
+        hasMedia: byId.get(item.id)?.hasMedia ?? false,
+      })),
+      nextCursor,
     };
+  }
+
+  async getMessageAttachment(userId: string, workspaceId: string, conversationId: string, messageId: string) {
+    await this.assertMember(workspaceId, userId);
+    const message = await this.prisma.message.findFirst({
+      where: { id: messageId, workspaceId, conversationId, conversation: { workspaceId } },
+      select: { mediaUrl: true, payload: true },
+    });
+    if (!message?.mediaUrl) throw new NotFoundException('Attachment not found');
+    return { dataUri: message.mediaUrl, filename: (message.payload as { fileName?: unknown } | null)?.fileName };
   }
 
   // ── writes ────────────────────────────────────────────────────────────────
@@ -189,25 +218,8 @@ export class InboxService {
     const endpoint =
       `${waServerUrl.replace(/\/+$/, '')}/api/sessions/${encodeURIComponent(dto.sessionId)}/messages/text`;
 
-    let resp: globalThis.Response;
-    try {
-      resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'X-Api-Token': token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: phone, text: dto.text }),
-      });
-    } catch {
-      throw new ServiceUnavailableException('WA Server unreachable. Message not sent.');
-    }
-    if (!resp.ok) {
-      const body = (await resp.json().catch(() => ({}))) as { message?: string; error?: string };
-      const reason = body.message || body.error;
-      if ((resp.status >= 400 && resp.status < 500) || resp.status === 501) {
-        throw new BadRequestException(reason || 'Could not start the conversation.');
-      }
-      throw new ServiceUnavailableException(reason || 'Session disconnected — reconnect to send.');
-    }
-    const result = (await resp.json().catch(() => ({}))) as { messageId?: string };
+    const result = await sendThroughWaServer(endpoint, token, { to: phone, text: dto.text },
+      'Could not start the conversation.');
     const waMessageId = result.messageId ?? `local-${randomUUID()}`;
     const waTimestamp = new Date();
 
@@ -266,7 +278,7 @@ export class InboxService {
 
     // getDecryptedToken re-checks membership + that the WA server is configured.
     const { waServerUrl, token } = await this.workspaces.getDecryptedToken(userId, workspaceId);
-    const to = convo.contact.phone;
+    const to = /@(?:hosted\.)?lid$/.test(convo.contact.jid) ? convo.contact.jid : convo.contact.phone;
     const base =
       `${waServerUrl.replace(/\/+$/, '')}/api/sessions/` +
       `${encodeURIComponent(convo.sessionId)}/messages`;
@@ -278,7 +290,7 @@ export class InboxService {
     let msgType: string;
     let msgBody: string | null;
     let msgPayload: Prisma.InputJsonValue | undefined;
-    // For sent images we keep the data URI so the thread can show the picture.
+    // Keep the attachment available even when the Inbox insert wins the webhook race.
     let msgMediaUrl: string | null = null;
 
     switch (kind) {
@@ -296,6 +308,7 @@ export class InboxService {
         msgType = 'document';
         msgBody = dto.fileName ?? null;
         msgPayload = { fileName: dto.fileName ?? null, mimetype: dto.mimetype ?? null };
+        msgMediaUrl = dto.media ?? null;
         break;
       case 'poll':
         endpoint = `${base}/poll`;
@@ -363,33 +376,7 @@ export class InboxService {
         msgPayload = undefined;
     }
 
-    let resp: globalThis.Response;
-    try {
-      resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'X-Api-Token': token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(sendBody),
-      });
-    } catch (err) {
-      this.logger.warn(`[Inbox] reply send transport error: ${String(err)}`);
-      throw new ServiceUnavailableException('WA Server unreachable. Reply not sent.');
-    }
-
-    if (!resp.ok) {
-      // Surface the real reason from wa-server (Meta/Baileys errors carry a
-      // message) instead of a blanket "disconnected".
-      const body = (await resp.json().catch(() => ({}))) as { message?: string; error?: string };
-      const reason = body.message || body.error;
-      this.logger.warn(
-        `[Inbox] reply send failed status=${resp.status} kind=${kind} session=${convo.sessionId} reason=${reason ?? 'n/a'}`,
-      );
-      // 4xx = bad input; 501 = capability not supported on this provider (e.g.
-      // polls on Meta). Both should surface the real reason, not "disconnected".
-      if ((resp.status >= 400 && resp.status < 500) || resp.status === 501) {
-        throw new BadRequestException(reason || `Could not send ${kind} message.`);
-      }
-      throw new ServiceUnavailableException(reason || 'Session disconnected — reconnect to send.');
-    }
+    const result = await sendThroughWaServer(endpoint, token, sendBody, `Could not send ${kind} message.`);
 
     // Reactions attach to an existing message — nothing to persist in the thread.
     if (kind === 'reaction') {
@@ -397,7 +384,6 @@ export class InboxService {
       return { ok: true };
     }
 
-    const result = (await resp.json().catch(() => ({}))) as { messageId?: string };
     const waMessageId = result.messageId ?? `local-${randomUUID()}`;
     const waTimestamp = new Date();
     const preview =
@@ -461,7 +447,7 @@ export class InboxService {
         id: c.contact.id,
         phone: c.contact.phone,
         // display priority: savedName ?? whatsappName ?? phone
-        name: c.contact.savedName ?? c.contact.whatsappName ?? c.contact.phone,
+        name: c.contact.savedName ?? c.contact.whatsappName ?? (c.contact.phone || 'WhatsApp contact'),
         savedName: c.contact.savedName,
         whatsappName: c.contact.whatsappName,
         avatarUrl: c.contact.avatarUrl,

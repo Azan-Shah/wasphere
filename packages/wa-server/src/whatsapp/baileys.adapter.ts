@@ -9,10 +9,12 @@ import makeWASocket, {
   DisconnectReason,
   S_WHATSAPP_NET,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   WASocket,
+  WAMessage,
+  WAMessageKey,
+  getInteractiveResponse,
   BaileysEventMap,
   proto,
   getContentType,
@@ -40,6 +42,10 @@ import {
   PresenceType,
 } from './whatsapp-adapter.interface';
 import { SessionConfig, SESSION_CONFIG_DEFAULTS } from './session-config.interface';
+import { messageCacheKey, sameChat, senderAddress } from './message-address';
+import { reserveSendSlot } from './send-pacing';
+
+export type { proto } from '@whiskeysockets/baileys';
 
 // Allowlist for Baileys disconnect reason strings surfaced in API responses / webhooks.
 // Prevents raw Boom payload text (which may contain internal state) reaching clients.
@@ -49,7 +55,7 @@ const SAFE_DISCONNECT_REASONS: Record<string, string> = {
   '408': 'Connection Timeout',
   '410': 'Gone',
   '428': 'Precondition Required',
-  '440': 'Login Timeout',
+  '440': 'Connection Replaced',
   '500': 'Internal Server Error',
   '503': 'Service Unavailable',
   'loggedOut': 'Logged out',
@@ -98,18 +104,20 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
   private readonly socketProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly socketProbes = new WeakMap<WASocket, Promise<boolean>>();
   private readonly deleting = new Set<string>();
-  private readonly MAX_RETRIES = 5;
   private readonly RETRY_DELAY_MS = 5000;
 
   // Per session: Map<messageId, proto.IWebMessageInfo>
   // Eviction: when size reaches 100, delete the oldest inserted key before inserting the new one.
-  private readonly messageCache = new Map<string, Map<string, proto.IWebMessageInfo>>();
+  private readonly messageCache = new Map<string, Map<string, WAMessage>>();
+  private readonly emittedPollVotes = new Map<string, Set<string>>();
   private readonly MESSAGE_CACHE_LIMIT = 100;
   private readonly qrMeta = new Map<string, { generatedAt: Date }>();
   // Profile-picture URL cache keyed by `${sessionId}:${jid}`. WhatsApp pic URLs
   // are temporary, so entries are refreshed after AVATAR_TTL_MS. A null url is
   // cached too (contact has no pic / pic is private) to avoid re-fetching.
   private readonly avatarCache = new Map<string, { url: string | null; at: number }>();
+  private readonly avatarRequests = new Map<string, Promise<string | null>>();
+  private readonly AVATAR_CACHE_LIMIT = 2_000;
   private readonly AVATAR_TTL_MS = 6 * 60 * 60 * 1000; // 6h
 
   constructor(private webhookService: WebhookService) {
@@ -165,20 +173,38 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     return `${id}@g.us`;
   }
 
-  private cacheMessage(sessionId: string, msg: proto.IWebMessageInfo) {
-    if (!msg.key?.id) return;
-    if (!this.messageCache.has(sessionId)) {
-      this.messageCache.set(sessionId, new Map());
-    }
-    const cache = this.messageCache.get(sessionId)!;
+  private cacheMessage(sessionId: string, msg: WAMessage) {
+    if (!msg.key?.id || !msg.message) return;
+    const cache = this.messageCache.get(sessionId) ?? new Map<string, WAMessage>();
+    const key = messageCacheKey(msg.key);
+    cache.delete(key);
     if (cache.size >= this.MESSAGE_CACHE_LIMIT) {
-      // Delete oldest entry (Map preserves insertion order)
-      cache.delete(cache.keys().next().value as string);
+      cache.delete(cache.keys().next().value!);
     }
-    cache.set(msg.key.id, msg);
+    cache.set(key, msg);
+    this.messageCache.set(sessionId, cache);
   }
 
-  private sessionUnavailable(sessionId: string): ServiceUnavailableException {
+  private cachedMessage(sessionId: string, key: WAMessageKey, matchDirection = true) {
+    if (!key.id || (matchDirection && typeof key.fromMe !== 'boolean')) return undefined;
+    return Array.from(this.messageCache.get(sessionId)?.values() ?? []).reverse().find((message) =>
+      message.key.id === key.id && sameChat(message.key, key) &&
+      (!matchDirection || Boolean(message.key.fromMe) === key.fromMe));
+  }
+
+  private retireSocket(sessionId: string, sock: WASocket, error: Boom) {
+    // Baileys 7 closes asynchronously. Publish the failure before returning a
+    // send error, and let the socket identity guard ignore a later close event.
+    void this.handleConnectionUpdate(sessionId, sock, {
+      connection: 'close',
+      lastDisconnect: { error, date: new Date() },
+    }).catch((err) => console.warn(`[${sessionId}] Reconnect notification failed: ${String(err)}`));
+    void Promise.resolve(sock.end(error)).catch((err) => {
+      console.warn(`[${sessionId}] Socket cleanup failed: ${String(err)}`);
+    });
+  }
+
+  private sessionUnavailable(sessionId: string, deliveryUncertain = false): ServiceUnavailableException {
     const info = this.getSessionInfo(sessionId);
     const reason = info.lastError ? `. ${info.lastError}` : '';
     const message = info.status === 'connected'
@@ -186,6 +212,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       : `Session ${sessionId} not connected (status: ${info.status})${reason}`;
     return new ServiceUnavailableException({
       error: 'SESSION_NOT_CONNECTED',
+      ...(deliveryUncertain ? { deliveryUncertain: true } : {}),
       message,
       sessionId,
       status: info.status,
@@ -201,7 +228,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     const sock = this.sessions.get(sessionId);
     if (info.status === 'connected' && sock) {
       if (sock.ws.isOpen) return sock;
-      sock.end(new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }));
+      this.retireSocket(sessionId, sock, new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }));
     }
     throw this.sessionUnavailable(sessionId);
   }
@@ -214,12 +241,13 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       if (this.sessions.get(sessionId) === sock && sock.ws.isOpen) {
         const code = (error as Boom)?.output?.statusCode;
         if (code === DisconnectReason.connectionClosed) {
-          sock.end(error as Boom);
+          this.retireSocket(sessionId, sock, error as Boom);
         } else if (code !== DisconnectReason.timedOut) {
           throw error;
         } else if (await this.probeSocket(sessionId, sock) && this.sessions.get(sessionId) === sock) {
           throw new ServiceUnavailableException({
             error: 'WA_REQUEST_TIMEOUT',
+            deliveryUncertain: true,
             message: 'The WhatsApp request timed out. Check the message status before retrying.',
             sessionId,
             status: 'connected',
@@ -227,46 +255,32 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         }
       }
       // If the WebSocket closed before Baileys emitted its close update, retire it now.
-      if (this.sessions.get(sessionId) === sock) this.getSocket(sessionId);
-      throw this.sessionUnavailable(sessionId);
+      if (this.sessions.get(sessionId) === sock && !sock.ws.isOpen) {
+        this.retireSocket(sessionId, sock, new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }));
+      }
+      throw this.sessionUnavailable(sessionId, true);
     }
   }
 
-  private sendMessage(sessionId: string, ...args: Parameters<WASocket['sendMessage']>) {
+  private async sendMessage(sessionId: string, ...args: Parameters<WASocket['sendMessage']>) {
+    const socket = this.getSocket(sessionId);
+    await reserveSendSlot(
+      () => this.sendWindow.get(sessionId) ?? [],
+      (window) => this.sendWindow.set(sessionId, window),
+      () => this.sessionConfigs.get(sessionId)?.max_messages_per_minute ?? 0,
+      () => {
+        if (this.getSocket(sessionId) !== socket) throw this.sessionUnavailable(sessionId);
+      },
+    );
     return this.runSocketOperation(sessionId, (sock) => sock.sendMessage(...args));
   }
 
   private async applyRandomDelay(sessionId: string): Promise<void> {
-    // Per-minute throughput cap first, then the human-like random pause.
-    await this.applyRateLimit(sessionId);
     const config = this.sessionConfigs.get(sessionId) ?? SESSION_CONFIG_DEFAULTS;
     const { random_delay_min_ms: min, random_delay_max_ms: max } = config;
     if (min === 0 && max === 0) return;
     const delay = min + Math.floor(Math.random() * (max - min + 1));
-    await new Promise(r => setTimeout(r, delay));
-  }
-
-  /**
-   * Enforce the per-session `max_messages_per_minute` cap with a rolling 60s
-   * window. When the cap is hit, pace the send by waiting until the oldest send
-   * in the window ages out — so the configured rate is never exceeded. 0 = off.
-   */
-  private async applyRateLimit(sessionId: string): Promise<void> {
-    const max = (this.sessionConfigs.get(sessionId) ?? SESSION_CONFIG_DEFAULTS).max_messages_per_minute ?? 0;
-    if (!max || max <= 0) return;
-    const WINDOW = 60_000;
-    const prune = (arr: number[], now: number) => arr.filter((t) => now - t < WINDOW);
-
-    let now = Date.now();
-    let win = prune(this.sendWindow.get(sessionId) ?? [], now);
-    if (win.length >= max) {
-      const waitMs = WINDOW - (now - win[0]) + 1;
-      await new Promise((r) => setTimeout(r, waitMs));
-      now = Date.now();
-      win = prune(win, now);
-    }
-    win.push(now);
-    this.sendWindow.set(sessionId, win);
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
 
   // ─── Proxy helpers ─────────────────────────────────────────────────────
@@ -393,12 +407,13 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
             clearTimeout(timeout);
           }
         }
-        sock.end(undefined);
+        await sock.end(undefined);
       }
 
       this.sessionInfo.delete(sessionId);
       this.sessionConfigs.delete(sessionId);
       this.messageCache.delete(sessionId);
+      this.emittedPollVotes.delete(sessionId);
       this.qrMeta.delete(sessionId);
       this.sendWindow.delete(sessionId);
       await fs.promises.rm(this.resolveSessionPath(sessionId), { recursive: true, force: true });
@@ -425,11 +440,8 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     }
     this.versionLookupExpiresAt = Date.now() + 60_000;
     this.versionLookup = (async () => {
-      const options = { timeout: 4_000 };
-      const live = await fetchLatestWaWebVersion(options);
+      const live = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(4_000) });
       if (live.isLatest) return live.version;
-      const upstream = await fetchLatestBaileysVersion(options);
-      if (upstream.isLatest) return upstream.version;
       console.warn('WhatsApp version lookup failed; using the version bundled with Baileys');
       return DEFAULT_CONNECTION_CONFIG.version;
     })();
@@ -496,16 +508,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, console as any),
       },
-      printQRInTerminal: true,
       browser: Browsers.macOS('Chrome'),
       markOnlineOnConnect: false,
       cachedGroupMetadata: async () => undefined,
       retryRequestDelayMs: 2000,
       // Required for Signal Protocol retries (e.g. poll vote decryption from @lid devices)
-      getMessage: async (key) => {
-        const cache = this.messageCache.get(sessionId);
-        return cache?.get(key.id ?? '')?.message ?? undefined;
-      },
+      getMessage: async (key) => this.cachedMessage(sessionId, key)?.message ?? undefined,
     };
 
     if (proxy) {
@@ -534,6 +542,18 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
     sock.ev.on('messages.update', async (updates) => {
       await this.webhookService.fire('messages.update', sessionId, updates.map(sanitizeMessageUpdate));
+      if (!(this.sessionConfigs.get(sessionId) ?? SESSION_CONFIG_DEFAULTS).receive_enabled) return;
+      for (const { key, update } of updates) {
+        for (const pollUpdate of update.pollUpdates ?? []) {
+          const voter = pollUpdate.pollUpdateMessageKey;
+          if (!voter || voter.fromMe || !pollUpdate.vote) continue;
+          await this.emitPollVote(sessionId, key, pollUpdate, {
+            key: voter,
+            messageTimestamp: pollUpdate.senderTimestampMs
+              ? Math.floor(Number(pollUpdate.senderTimestampMs) / 1_000) : undefined,
+          });
+        }
+      }
     });
 
     sock.ev.on('message-receipt.update', async (updates) => {
@@ -580,12 +600,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         attrs: { to: S_WHATSAPP_NET, type: 'get', xmlns: 'w:p' },
         content: [{ tag: 'ping', attrs: {} }],
       }, SOCKET_PROBE_TIMEOUT_MS);
-      if (!('tag' in response) || response.tag !== 'iq' || response.attrs.type !== 'result') {
+      if (!response || !('tag' in response) || response.tag !== 'iq' || response.attrs.type !== 'result') {
         throw new Error('Unexpected WhatsApp ping response');
       }
     } catch {
       if (this.sessions.get(sessionId) === sock) {
-        sock.end(new Boom(SOCKET_UNRESPONSIVE, { statusCode: DisconnectReason.timedOut }));
+        this.retireSocket(sessionId, sock, new Boom(SOCKET_UNRESPONSIVE, { statusCode: DisconnectReason.timedOut }));
       }
       return false;
     }
@@ -686,7 +706,10 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         (lastDisconnect?.error as any)?.output?.payload?.error ?? String(statusCode ?? 'unknown');
       const safeReason = sanitiseReason(String(statusCode ?? rawReason));
       const probeFailed = lastDisconnect?.error?.message === SOCKET_UNRESPONSIVE;
-      const lastError = statusCode === 405 ? PAIRING_REJECTED : safeReason;
+      const lastError = statusCode === 405 ? PAIRING_REJECTED
+        : statusCode === DisconnectReason.connectionReplaced
+          ? 'WhatsApp replaced this connection. Check for another server using the same session.'
+          : safeReason;
       const disconnectedInfo: SessionInfo = {
         ...info,
         qrCode: undefined,
@@ -711,7 +734,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       }
 
       const newRetryCount = (info.retryCount ?? 0) + 1;
-      const isAuthFailure = statusCode === 401 || statusCode === 405
+      const isAuthFailure = statusCode === 405 || statusCode === DisconnectReason.connectionReplaced
         || rawReason === 'loggedOut' || rawReason === 'badSession';
       const maxAttempts = parseInt(process.env.MAX_RECONNECT_ATTEMPTS ?? '5', 10);
 
@@ -745,7 +768,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       };
       this.sessionInfo.set(sessionId, pending);
 
-      const delay = this.RETRY_DELAY_MS * Math.pow(2, info.retryCount); // exponential backoff
+      const delay = Math.min(300_000, this.RETRY_DELAY_MS * 2 ** info.retryCount);
       console.log(
         `[${sessionId}] Reconnecting in ${delay}ms (attempt ${newRetryCount}/${maxAttempts})`,
       );
@@ -772,9 +795,6 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
     for (const msg of messages) {
       if (msg.key.fromMe) continue; // ignore own messages
-
-      // Cache message for quoted reply support
-      this.cacheMessage(sessionId, msg);
 
       const config = this.sessionConfigs.get(sessionId) ?? SESSION_CONFIG_DEFAULTS;
 
@@ -806,28 +826,16 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       ) {
         continue;
       }
-      const isGroup = msg.key.remoteJid?.endsWith('@g.us');
-
-      // LID addressing: remoteJid may be an opaque "<id>@lid". The real phone
-      // number (PN) is on key.senderPn. Forward both so the dashboard resolves
-      // the true number for display + as the reply target.
-      const lidKey = msg.key as typeof msg.key & {
-        senderPn?: string | null;
-        senderLid?: string | null;
-      };
-      const senderPn = lidKey.senderPn ?? null;
-
-      const senderJid = senderPn ?? msg.key.remoteJid ?? '';
-      const avatarUrl = await this.getAvatarUrl(sessionId, senderJid);
+      const { senderJid, senderPn, senderLid, isGroup } = senderAddress(msg.key);
+      const avatarUrl = await this.getAvatarUrl(sessionId, senderJid ?? '');
 
       const basePayload = {
         messageId: msg.key.id,
         from: msg.key.remoteJid,
         sender: msg.key.participant || msg.key.remoteJid,
-        // canonical phone-number JID (falls back to remoteJid when not @lid)
-        senderJid,
+        senderJid: senderJid ?? msg.key.remoteJid,
         senderPn,
-        senderLid: lidKey.senderLid ?? (msg.key.remoteJid?.endsWith('@lid') ? msg.key.remoteJid : null),
+        senderLid,
         avatarUrl,
         isGroup,
         timestamp: msg.messageTimestamp,
@@ -870,28 +878,18 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       } else if (contentType === 'reactionMessage') {
         content.reaction = msg.message?.reactionMessage?.text;
         content.replyMessageId = msg.message?.reactionMessage?.key?.id;
-      } else if (contentType === 'buttonsResponseMessage') {
-        // Customer tapped a reply button — expose both the visible text AND the
-        // stable button id (for automation/webhook routing).
-        content.text = msg.message?.buttonsResponseMessage?.selectedDisplayText;
-        content.selectionId = msg.message?.buttonsResponseMessage?.selectedButtonId;
-        content.interactiveKind = 'button_reply';
-      } else if (contentType === 'listResponseMessage') {
-        const lr = msg.message?.listResponseMessage;
-        content.text = lr?.title;
-        content.selectionId = lr?.singleSelectReply?.selectedRowId;
-        content.selectionDescription = lr?.description;
-        content.interactiveKind = 'list_reply';
-      } else if (contentType === 'templateButtonReplyMessage') {
-        content.text = msg.message?.templateButtonReplyMessage?.selectedDisplayText;
-        content.selectionId = msg.message?.templateButtonReplyMessage?.selectedId;
-        content.interactiveKind = 'quick_reply';
       }
 
-      // Interactive replies render as plain text in the inbox; map their type so
-      // the thread/ingest treat them like a normal text message.
-      const INTERACTIVE_REPLY = ['buttonsResponseMessage', 'listResponseMessage', 'templateButtonReplyMessage'];
-      const outType = INTERACTIVE_REPLY.includes(contentType) ? 'conversation' : contentType;
+      const reply = getInteractiveResponse(msg.message);
+      const outType = reply ? 'conversation' : contentType;
+      if (reply) {
+        content.text = (reply.type === 'list' ? reply.title : reply.text) || reply.id;
+        content.selectionId = reply.id;
+        content.interactiveKind = reply.type === 'list' || (reply.type === 'native_flow' && reply.name === 'single_select')
+          ? 'list_reply' : reply.type === 'buttons' ? 'button_reply' : 'quick_reply';
+        if (reply.type === 'list') content.selectionDescription = reply.description;
+        if (reply.quotedId) content.quotedMessageId = reply.quotedId;
+      }
 
       // Download media (image/sticker/video/voice/audio/document) inline so the
       // inbox can show or play it.
@@ -935,14 +933,23 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     const sock = this.sessions.get(sessionId);
     if (!sock) return hit?.url ?? null;
 
-    let url: string | null = null;
-    try {
-      url = (await sock.profilePictureUrl(jid, 'image')) ?? null;
-    } catch {
-      url = null; // 404 (no pic) / 401 (private) / rate-limited
-    }
-    this.avatarCache.set(cacheKey, { url, at: Date.now() });
-    return url;
+    const pending = this.avatarRequests.get(cacheKey);
+    if (pending) return pending;
+    this.avatarCache.delete(cacheKey);
+    const request = sock.profilePictureUrl(jid, 'image')
+      .then((url) => url ?? null, () => null)
+      .then((url) => {
+        if (this.sessions.get(sessionId) === sock) {
+          if (this.avatarCache.size >= this.AVATAR_CACHE_LIMIT) {
+            this.avatarCache.delete(this.avatarCache.keys().next().value!);
+          }
+          this.avatarCache.set(cacheKey, { url, at: Date.now() });
+        }
+        return url;
+      })
+      .finally(() => this.avatarRequests.delete(cacheKey));
+    this.avatarRequests.set(cacheKey, request);
+    return request;
   }
 
   /**
@@ -951,7 +958,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
    */
   private async downloadInboundMedia(
     sessionId: string,
-    msg: proto.IWebMessageInfo,
+    msg: WAMessage,
     type: string,
   ): Promise<string | null> {
     const CAP = 16 * 1024 * 1024; // 16 MB inline cap (data URI); larger -> skip
@@ -998,7 +1005,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
    * option names. Best-effort: poll decryption is fragile (needs the original
    * poll's secret in cache), so any failure is logged and swallowed.
    */
-  private async handlePollVote(sessionId: string, msg: proto.IWebMessageInfo): Promise<void> {
+  private async handlePollVote(sessionId: string, msg: WAMessage): Promise<void> {
     try {
       const update = msg.message?.pollUpdateMessage;
       const creationKey = update?.pollCreationMessageKey;
@@ -1008,7 +1015,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       // key.fromMe tells us who created the poll — the vote's
       // pollCreationMessageKey does NOT (it's from the voter's perspective, so
       // fromMe is always false there).
-      const cachedPoll = this.messageCache.get(sessionId)?.get(creationKey.id);
+      const cachedPoll = this.cachedMessage(sessionId, { ...creationKey, remoteJid: msg.key.remoteJid, remoteJidAlt: msg.key.remoteJidAlt }, false);
       const pollContent = cachedPoll?.message;
       const encKey = pollContent?.messageContextInfo?.messageSecret;
       if (!pollContent || !encKey) return; // poll not in cache — cannot decrypt
@@ -1021,17 +1028,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
       // Voter + creator can each be addressed by LID or phone-number (PN).
       // Per Baileys issue #2342 the winning combo for current WhatsApp is
       // creator=LID + voter=PN, so we list those first.
-      const vk = msg.key as typeof msg.key & { senderPn?: string | null };
-      const voterPn = vk.senderPn ? jidNormalizedUser(vk.senderPn) : '';
-      const voterLid = msg.key.remoteJid?.endsWith('@lid')
-        ? jidNormalizedUser(msg.key.remoteJid)
-        : '';
-
-      const pollFromMe = cachedPoll?.key?.fromMe ?? false;
-      const creators = pollFromMe
-        ? [...new Set([meLid, meId].filter(Boolean))] // we created the poll
-        : [...new Set([voterLid, voterPn, getKeyAuthor(creationKey, meId)].filter(Boolean))];
-      const voters = [...new Set([voterPn, voterLid].filter(Boolean))];
+      const voter = senderAddress(msg.key);
+      const author = senderAddress(cachedPoll.key);
+      const creators = cachedPoll.key.fromMe
+        ? [...new Set([meLid, meId].filter(Boolean))]
+        : [...new Set([author.senderLid, author.senderPn, getKeyAuthor(cachedPoll.key, meId)].filter(Boolean))];
+      const voters = [...new Set([voter.senderPn, voter.senderLid].filter(Boolean))];
 
       let voteMsg: ReturnType<typeof decryptPollVote> | undefined;
       let lastErr: unknown;
@@ -1062,51 +1064,67 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
         return;
       }
 
-      const aggregated = getAggregateVotesInPollMessage(
-        { message: pollContent, pollUpdates: [{ pollUpdateMessageKey: msg.key, vote: voteMsg }] },
-        meId,
-      );
-      const selected = aggregated.filter((a) => a.voters.length > 0).map((a) => a.name);
-
-      const displaySenderPn = vk.senderPn ?? null;
-      const displayJid = displaySenderPn ?? msg.key.remoteJid ?? '';
-
-      await this.webhookService.fire('message.received', sessionId, {
-        messageId: msg.key.id,
-        from: msg.key.remoteJid,
-        sender: msg.key.participant || msg.key.remoteJid,
-        senderJid: displayJid,
-        senderPn: displaySenderPn,
-        senderLid: msg.key.remoteJid?.endsWith('@lid') ? msg.key.remoteJid : null,
-        avatarUrl: await this.getAvatarUrl(sessionId, displayJid),
-        isGroup: false,
-        timestamp: msg.messageTimestamp,
-        type: 'poll_vote',
-        content: {
-          pollMessageId: creationKey.id,
-          pollName: pollContent.pollCreationMessage?.name ?? pollContent.pollCreationMessageV3?.name,
-          selectedOptions: selected,
-          text: selected.length ? `🗳️ Voted: ${selected.join(', ')}` : '🗳️ Cleared their vote',
-        },
-        message: sanitizeMessage(msg),
-      });
-
-      // Dedicated, integration-friendly event so order-confirmation flows
-      // (Shopify/Woo, PRD §2.3) can subscribe to votes only — not all messages.
-      await this.webhookService.fire('poll.vote', sessionId, {
-        pollMessageId: creationKey.id,
-        pollName: pollContent.pollCreationMessage?.name ?? pollContent.pollCreationMessageV3?.name,
-        selectedOptions: selected,
-        voter: {
-          jid: displayJid,
-          phone: (displaySenderPn ?? msg.key.remoteJid ?? '').split('@')[0].replace(/[^0-9]/g, ''),
-        },
-        messageId: msg.key.id,
-        timestamp: msg.messageTimestamp,
-      });
+      await this.emitPollVote(sessionId, cachedPoll.key, {
+        pollUpdateMessageKey: msg.key,
+        vote: voteMsg,
+        senderTimestampMs: update.senderTimestampMs,
+      }, msg);
     } catch (err) {
       console.warn(`[PollVote] decode failed session=${sessionId}: ${String(err)}`);
     }
+  }
+
+  private async emitPollVote(sessionId: string, pollKey: WAMessageKey, vote: proto.IPollUpdate, message: WAMessage) {
+    const poll = this.cachedMessage(sessionId, pollKey, false);
+    const messageId = message.key.id;
+    if (!poll?.message || !pollKey.id || !messageId || !vote.vote) return;
+    const { senderJid, senderPn, senderLid, isGroup } = senderAddress(message.key);
+    if (!senderJid || !message.key.remoteJid) return;
+
+    // A vote can arrive as both a raw message and the decrypted update in v7.
+    const voteId = JSON.stringify([pollKey.id, messageId]);
+    const emitted = this.emittedPollVotes.get(sessionId) ?? new Set<string>();
+    if (emitted.has(voteId)) return;
+
+    const me = this.sessions.get(sessionId)?.user?.id;
+    const options = getAggregateVotesInPollMessage(
+      { message: poll.message, pollUpdates: [vote] },
+      me && jidNormalizedUser(me),
+    );
+    const selected = options.filter((option) => option.voters.length > 0).map((option) => option.name);
+    if (!options.length) return;
+    const pollName = poll.message.pollCreationMessage?.name ?? poll.message.pollCreationMessageV3?.name;
+    emitted.add(voteId);
+    if (emitted.size > 2_000) emitted.delete(emitted.values().next().value!);
+    this.emittedPollVotes.set(sessionId, emitted);
+
+    await this.webhookService.fire('message.received', sessionId, {
+      messageId,
+      from: message.key.remoteJid,
+      sender: message.key.participant || message.key.remoteJid,
+      senderJid,
+      senderPn,
+      senderLid,
+      avatarUrl: await this.getAvatarUrl(sessionId, senderJid),
+      isGroup,
+      timestamp: message.messageTimestamp,
+      type: 'poll_vote',
+      content: {
+        pollMessageId: pollKey.id,
+        pollName,
+        selectedOptions: selected,
+        text: selected.length ? `🗳️ Voted: ${selected.join(', ')}` : '🗳️ Cleared their vote',
+      },
+      message: sanitizeMessage(message),
+    });
+    await this.webhookService.fire('poll.vote', sessionId, {
+      pollMessageId: pollKey.id,
+      pollName,
+      selectedOptions: selected,
+      voter: { jid: senderJid, phone: senderPn?.split('@')[0] ?? '' },
+      messageId,
+      timestamp: message.messageTimestamp,
+    });
   }
 
   // ─── Session restore on restart ────────────────────────────────────────
@@ -1209,8 +1227,7 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
 
     const options: any = {};
     if (quotedMessageId) {
-      const cache = this.messageCache.get(sessionId);
-      const quotedMsg = cache?.get(quotedMessageId);
+      const quotedMsg = this.cachedMessage(sessionId, { id: quotedMessageId, remoteJid: jid }, false);
       options.quoted = quotedMsg ?? { key: { id: quotedMessageId } };
     }
 
@@ -1354,15 +1371,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const result = await this.sendMessage(sessionId, jid, {
-      text,
-      footer,
-      buttons: buttons.map((b) => ({
-        buttonId: b.id,
-        buttonText: { displayText: b.text },
-        type: 1,
-      })),
-      headerType: 1,
-    } as any);
+      interactive: {
+        body: text,
+        footer,
+        nativeFlow: { buttons: buttons.map(({ id, text: label }) => ({ type: 'quick_reply', id, text: label })) },
+      },
+    });
     return { messageId: result?.key?.id, status: 'sent' };
   }
 
@@ -1378,13 +1392,12 @@ export class BaileysAdapter implements IWhatsAppAdapter, OnModuleInit {
     await this.applyRandomDelay(sessionId);
     const jid = this.toJid(to);
     const result = await this.sendMessage(sessionId, jid, {
-      text,
-      title,
-      footer: '',
-      buttonText,
-      sections,
-      listType: 1,
-    } as any);
+      interactive: {
+        header: { title },
+        body: text,
+        nativeFlow: { buttons: [{ type: 'single_select', title: buttonText, sections }] },
+      },
+    });
     return { messageId: result?.key?.id, status: 'sent' };
   }
 
