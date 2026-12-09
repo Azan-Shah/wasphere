@@ -25,6 +25,8 @@ export interface SessionInfo {
   retryCount: number;
   lastDisconnectReason: string | null;
   lastDisconnectCode?: number | null;
+  lastDisconnectAt?: Date;
+  lastSocketAckAt?: Date;
   lastError?: string | null;
   proxy?: string;
   config: SessionConfig;

@@ -2,12 +2,12 @@
 
 **Project:** WaSphere — wa-server package (fork: `Azan-Shah/wasphere`)
 **Found by:** Hermes agent, during the 2026-12-01 ePTW production incident
-**Updated:** 2026-12-08 — adds Bug 4 (half-open socket wedge after reconnect), status updates on Bugs 1–3
+**Updated:** 2026-12-09 — Bugs 2–4 resolved in source. Production verification for the ePTW session is pending.
 **Status of prod when found:** `eptw` WhatsApp session dead — cannot re-pair, no QR ever served, zero messages sendable
 
 ---
 
-## TL;DR — what to fix
+## Original pairing incident (Bug 1, resolved in v1.3.0)
 
 WhatsApp now **rejects wa-server's client fingerprint at registration**: every fresh pairing attempt reaches
 `not logged in, attempting registration...` and is disconnected within ~1 second with
@@ -96,7 +96,14 @@ WhatsApp now refuses for new pairings.
 
 ---
 
-## Bug 4 — CRITICAL (NEW 2026-12-08): half-open socket after reconnect — sends 500 while dashboard shows connected
+## Bug 4 — CRITICAL: half-open socket after reconnect — **RESOLVED IN SOURCE 2026-12-09**
+
+**Resolution.** WA Server requires an acknowledged WhatsApp IQ ping before publishing
+`connected` on an open socket. It then checks every 20 seconds with an 8-second reply
+deadline. A failed probe ends the current socket and triggers the existing reconnect
+backoff using the saved credentials. The session reports `disconnected` during backoff
+and `failed` if the retry budget is exhausted. The probe measures the peer's response
+directly, independently of Baileys' optional initialization-query log messages.
 
 **Found:** 2026-12-01 (first occurrence), recurred **2026-12-08** (twice same morning: ~07:16Z and again later).
 
@@ -142,12 +149,18 @@ surface the failure or kill the session — so nothing triggers a proper reconne
 
 **Operational stopgap in place (2026-12-08, not a code fix):** a watchdog on the host (systemd user timer,
 15 min) tails wa-server logs for the wedge signatures (`init queries` timeouts / `Disconnected … 408|428`),
-canary-sends via the public API, restarts the container via Portainer on failure, and reports. Root-cause fix in
-wa-server is still needed — the watchdog treats the symptom.
+canary-sends via the public API, restarts the container via Portainer on failure, and reports.
+This was the stopgap before the source fix.
 
 ---
 
-## Bug 2 — MEDIUM: send API returns bare HTTP 500 when the session is dead — **STILL OPEN, worsening in practice**
+## Bug 2 — MEDIUM: send API returns bare HTTP 500 when the session is dead — **RESOLVED IN SOURCE 2026-12-09**
+
+**Resolution.** WA Server sends return HTTP 503 with `SESSION_NOT_CONNECTED` and session
+diagnostics when the Baileys socket is unavailable, including during a send. When a
+request times out and the socket still acknowledges its probe, the response is HTTP 503
+with `WA_REQUEST_TIMEOUT`. An unknown session returns 404. Unexpected internal errors
+continue through the standard error handler.
 
 **Evidence:** the 01 Dec blast attempt got 3 consecutive `HTTP 500` responses (no useful body) while the session
 was dead; the caller had no way to distinguish "internal error" from "session not connected".
@@ -162,7 +175,12 @@ endpoint should return **409/503** with a JSON error such as
 
 ---
 
-## Bug 3 — MINOR: session-state observability — **STILL OPEN**
+## Bug 3 — MINOR: session-state observability — **RESOLVED IN SOURCE 2026-12-09**
+
+**Resolution.** Session list and detail return `status`, `retryCount`, `lastError`,
+`lastDisconnectReason`, `lastDisconnectCode`, `lastDisconnectAt` and `lastSocketAckAt`
+as available. A successful reconnect resets the retry count and active error, and keeps
+the last disconnect reason, code and time for diagnosis.
 
 - While the session was dead (logs looping 405s), the API still reported state `connecting`.
 - During the Bug-4 wedge the API reports `connected` while sends all fail — the most misleading state of all.
@@ -182,10 +200,14 @@ endpoint should return **409/503** with a JSON error such as
    `Disconnected — code: 405, Method Not Allowed` within ~1 second.
 4. Dashboard shows `failed`; QR is never generated; the phone is never prompted.
 
-**Bug 4 (current):** hard to reproduce deterministically — trigger is a reconnect right after a
+**Bug 4 (production incident):** hard to reproduce deterministically — trigger is a reconnect right after a
 `408`/`428` disconnect. Seen on 2026-12-01 and twice on 2026-12-08. Watch for
 `connected to WA` + `13 pre-keys found on server` followed within ~1 min by `init queries Timed Out` while
 sends return 500. That combination = wedged.
+
+**Regression coverage.** Simulated sockets verify the initial acknowledgement gate, loss of
+heartbeat replies, recovery on a replacement socket, retry exhaustion, late results from
+superseded sockets and structured send errors. Live WhatsApp verification remains pending.
 
 ---
 

@@ -25,7 +25,7 @@ import { BulkMessageDto } from './dto/bulk-message.dto';
 import { BulkJob } from './bulk-message.types';
 
 @ApiTags('Messages')
-@ApiResponse({ status: 503, description: 'Known Baileys session is offline (SESSION_NOT_CONNECTED).' })
+@ApiResponse({ status: 503, description: 'Baileys session unavailable (SESSION_NOT_CONNECTED) or a WhatsApp request timed out on a verified connection (WA_REQUEST_TIMEOUT).' })
 @Controller('sessions/:sessionId/messages')
 @UseGuards(RateLimitGuard)
 @UseInterceptors(OutboundEventInterceptor)

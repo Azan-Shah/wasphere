@@ -19,7 +19,7 @@ export class SessionsController {
     summary: 'List all sessions',
     description: 'Returns an array of all registered WhatsApp sessions and their current status (connected, pending QR, disconnected).',
   })
-  @ApiResponse({ status: 200, description: 'Array of session objects.' })
+  @ApiResponse({ status: 200, description: 'Array of session objects. Baileys sessions report retryCount, lastError, lastDisconnectReason, lastDisconnectCode, lastDisconnectAt and lastSocketAckAt when available.' })
   @ApiResponse({ status: 401, description: 'Missing or invalid X-Api-Token.' })
   getAll() {
     return this.sessionsService.getAllSessions();
@@ -32,7 +32,7 @@ export class SessionsController {
     description: 'Returns the status and details for a single session. If the session is awaiting QR scan, the response includes a base64-encoded QR code image.',
   })
   @ApiParam({ name: 'id', description: 'Session identifier (alphanumeric, hyphens, underscores only)', example: 'my-session' })
-  @ApiResponse({ status: 200, description: 'Session info object.' })
+  @ApiResponse({ status: 200, description: 'Session info object. Baileys sessions report retryCount, lastError, lastDisconnectReason, lastDisconnectCode, lastDisconnectAt and lastSocketAckAt when available.' })
   @ApiResponse({ status: 401, description: 'Missing or invalid X-Api-Token.' })
   @ApiResponse({ status: 404, description: 'Session not found.' })
   getOne(@Param('id', ValidateSessionIdPipe) id: string) {
